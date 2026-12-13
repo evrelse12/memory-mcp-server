@@ -353,6 +353,14 @@ async def weak_facts(
     """Facts fading below effective confidence 0.3."""
     return await ctx.tools.weak_facts(limit=limit)
 
+@mcp.tool()
+@tool_errors
+async def run_maintenance() -> dict:
+    """Manually trigger the full nightly maintenance and reflection pipeline.
+    Runs consolidation, dedup, decay, enrichment, NLI shadow, regulator, and critic.
+    Safe to call concurrently with the scheduler (uses internal lock)."""
+    return await ctx.maintenance.run_nightly()
+
 @mcp.prompt()
 def memory_protocol(language: str = "en") -> str:
     """Reference system prompt for hosts: the per-turn memory protocol."""

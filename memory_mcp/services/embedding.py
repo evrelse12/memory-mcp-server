@@ -91,6 +91,11 @@ class EmbeddingService:
             headers=({"Authorization": f"Bearer {self._key}"} if self._key else {}),
         )
 
+    @property
+    def dim(self) -> int:
+        """Vector dimension this service produces (Embedder port)."""
+        return self._dim
+
     async def close(self) -> None:
         await self._client.aclose()
 

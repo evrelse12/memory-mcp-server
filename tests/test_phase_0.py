@@ -1,5 +1,5 @@
 # tests/test_phase_0.py
-"""Phase 0: schema v4 migration (status, nli_score, generator/critic_model)."""
+"""Phase 0: schema v5 migration (status, nli_score, generator/critic_model, scope, classification)."""
 import aiosqlite
 import pytest
 
@@ -83,12 +83,11 @@ async def _create_v3_schema(db_file, with_data=False):
 
 async def _user_version(db) -> int:
     async with db.get_read_connection().execute("PRAGMA user_version") as cur:
-        row = await cur.fetchone()
-    return row[0]
+        return (await cur.fetchone())[0]
 
 
 @pytest.mark.asyncio
-async def test_migration_v3_to_v4(tmp_path):
+async def test_migration_v3_to_v5(tmp_path):
     """Migration adds columns and sets version; existing data preserved."""
     db_file = tmp_path / "test.db"
     await _create_v3_schema(db_file)
@@ -97,21 +96,23 @@ async def test_migration_v3_to_v4(tmp_path):
     await db.initialize()
 
     cols = await db._column_names("nodes")
-    assert {"status", "nli_score", "generator_model", "critic_model"} <= set(cols)
-    assert await _user_version(db) == 4
+    assert {"status", "nli_score", "generator_model", "critic_model",
+            "scope", "classification"} <= set(cols)
+    assert await _user_version(db) == 5
     await db.close()
 
 
 @pytest.mark.asyncio
-async def test_new_db_starts_at_v4(tmp_path):
-    """Fresh DB is created at schema v4 immediately."""
+async def test_new_db_starts_at_v5(tmp_path):
+    """Fresh DB is created at schema v5 immediately."""
     db_file = tmp_path / "fresh.db"
     db = Database(db_file)
     await db.initialize()
 
-    assert await _user_version(db) == 4
+    assert await _user_version(db) == 5
     cols = await db._column_names("nodes")
-    assert {"status", "nli_score", "generator_model", "critic_model"} <= set(cols)
+    assert {"status", "nli_score", "generator_model", "critic_model",
+            "scope", "classification"} <= set(cols)
     await db.close()
 
 
@@ -127,7 +128,7 @@ async def test_migration_idempotent(tmp_path):
 
     db3 = Database(db_file)
     await db3.initialize()
-    assert await _user_version(db3) == 4
+    assert await _user_version(db3) == 5
     await db3.close()
 
 
@@ -154,9 +155,9 @@ async def test_existing_data_preserved(tmp_path):
     await db.initialize()
 
     async with db.get_read_connection().execute(
-        "SELECT content, status FROM nodes WHERE id='n1'"
-    ) as cur:
-        r = await cur.fetchone()
-    assert r["content"] == "Test fact"
-    assert r["status"] == "canonical"
+            "SELECT content, scope, classification FROM nodes WHERE id='n1'") as cur:
+        row = await cur.fetchone()
+    assert row["content"] == "Test fact"
+    assert row["scope"] == "local"
+    assert row["classification"] == "internal"
     await db.close()

@@ -13,7 +13,7 @@ from memory_mcp.config.settings import settings
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 class Database:
     def __init__(self, db_path: Path | None = None):
@@ -41,6 +41,7 @@ class Database:
         await self._guard_schema_version()
         await self._create_schema()
         await self._migrate()
+        await self._create_indexes()   # AFTER _migrate: new columns must exist
         await self._apply_pragmas()
         await self._check_embedding_meta()   # AFTER _apply_pragmas, OUTSIDE it
         logger.info("Database initialized: %s (schema v%d)",
@@ -72,6 +73,7 @@ class Database:
                 f"or older); downgrade not supported, use an older code version")
 
     async def _create_schema(self) -> None:
+        """Tables, FTS, triggers, vec tables. Indexes are created later."""
         w = self._write
         async with w.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'") as cur:
@@ -100,7 +102,9 @@ class Database:
                     status TEXT DEFAULT 'canonical',
                     nli_score REAL,
                     generator_model TEXT,
-                    critic_model TEXT
+                    critic_model TEXT,
+                    scope TEXT NOT NULL DEFAULT 'local',
+                    classification TEXT NOT NULL DEFAULT 'internal'
                 )
             """):
                 pass
@@ -134,7 +138,9 @@ class Database:
                     first_seen INTEGER NOT NULL,
                     last_updated INTEGER NOT NULL,
                     mention_count INTEGER NOT NULL DEFAULT 1,
-                    attributes TEXT NOT NULL DEFAULT '{}'
+                    attributes TEXT NOT NULL DEFAULT '{}',
+                    scope TEXT NOT NULL DEFAULT 'local',
+                    classification TEXT NOT NULL DEFAULT 'internal'
                 )
             """):
                 pass
@@ -213,7 +219,8 @@ class Database:
         """):
             pass
 
-        # Indexes (idempotent)
+    async def _create_indexes(self) -> None:
+        """Idempotent indexes. Runs AFTER _migrate so new columns exist."""
         for idx in (
             "CREATE INDEX IF NOT EXISTS idx_nodes_type_valid "
             "ON nodes(type, valid_until)",
@@ -221,6 +228,8 @@ class Database:
             "ON nodes(session_id, event_time)",
             "CREATE INDEX IF NOT EXISTS idx_nodes_event_time "
             "ON nodes(event_time)",
+            "CREATE INDEX IF NOT EXISTS idx_nodes_scope "
+            "ON nodes(scope, valid_until)",
             "CREATE INDEX IF NOT EXISTS idx_edges_relation "
             "ON edges(relation_type, valid_until)",
             "CREATE INDEX IF NOT EXISTS idx_edges_source "
@@ -235,7 +244,7 @@ class Database:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_triple "
             "ON edges(source_id, target_id, relation_type)",
         ):
-            async with w.execute(idx):
+            async with self._write.execute(idx):
                 pass
 
     async def _migrate(self) -> None:
@@ -264,6 +273,20 @@ class Database:
                     "UPDATE nodes SET status='canonical' "
                     "WHERE status IS NULL OR status=''"):
                 pass
+
+        if version < 5:
+            # v5: multi-user scope + classification. Inert in single-user mode;
+            # corporate plugin reassigns 'local' rows during onboarding.
+            for table in ("nodes", "entities"):
+                cols = await self._column_names(table)
+                for col, defn in (
+                    ("scope", "TEXT NOT NULL DEFAULT 'local'"),
+                    ("classification", "TEXT NOT NULL DEFAULT 'internal'"),
+                ):
+                    if col not in cols:
+                        async with self._write.execute(
+                                f"ALTER TABLE {table} ADD COLUMN {col} {defn}"):
+                            pass
 
         async with self._write.execute(f"PRAGMA user_version = {SCHEMA_VERSION}"):
             pass
