@@ -225,6 +225,21 @@ class MaintenanceService:
         base = nli_score if nli_score is not None else 0.5
         return round(min(1.0, max(0.6, 0.6 + 0.4 * max(0.0, base))), 4)
 
+    @staticmethod
+    def _validate_verdict(v: dict, source_ids: set) -> str | None:
+        """Validate critic verdict.
+
+        Returns "approve" / "reject" / None (inconclusive).
+        """
+        if not isinstance(v, dict) or not isinstance(v.get("approve"), bool):
+            return None
+        if not v["approve"]:
+            return "reject"
+        ev = v.get("evidence_ids") or []
+        if not ev or not set(ev) <= source_ids:
+            return None
+        return "approve"
+
     async def _regulate(self, now: int) -> dict:
         """Pure-code regulator: NLI gate + stale-hypothesis archival (no LLM)."""
         gated_reject = gated_promote = archived = 0

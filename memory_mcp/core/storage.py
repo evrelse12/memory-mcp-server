@@ -289,7 +289,8 @@ class Storage:
             [
                 (f"DELETE FROM vec_nodes WHERE node_id IN ({ph})", ids),
                 (f"DELETE FROM node_entities WHERE node_id IN ({ph})", ids),
-                (f"DELETE FROM edges WHERE source_id IN ({ph}) OR target_id IN ({ph})", ids),
+                (f"DELETE FROM edges WHERE source_id IN ({ph}) OR target_id IN ({ph})",
+                 (*ids, *ids)),
                 (f"DELETE FROM nodes WHERE id IN ({ph})", ids),
             ],
             wait=wait,
