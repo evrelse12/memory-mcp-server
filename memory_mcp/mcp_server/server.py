@@ -113,7 +113,7 @@ async def teardown(app: AppContext | None) -> None:
         pass
     # 3. PRAGMA optimize BEFORE stopping the queue (it needs a live connection)
     try:
-        await asyncio.wait_for(app.storage.raw("PRAGMA optimize"), timeout=2)
+        await asyncio.wait_for(app.storage.quick_optimize(), timeout=2)
     except (asyncio.TimeoutError, Exception):
         pass
     # 4. Flush WriteQueue

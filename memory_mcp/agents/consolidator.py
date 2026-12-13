@@ -150,9 +150,8 @@ class Consolidator:
 
     async def _mark_hypothesis(self, node_id: str) -> None:
         """LLM-inferred facts start unverified; Reflection promotes/rejects."""
-        await self._s.execute(
-            "UPDATE nodes SET status='hypothesis', generator_model=? WHERE id=?",
-            (settings.llm_model, node_id), wait=True)
+        await self._s.set_status(node_id, "hypothesis",
+                                 generator_model=settings.llm_model)
 
     async def _store(self, session_id, chunk, facts):
         if not facts:

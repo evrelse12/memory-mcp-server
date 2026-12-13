@@ -79,6 +79,11 @@ class Storage:
     def db(self) -> Database:
         return self._db
 
+    @property
+    def has_math_functions(self) -> bool:
+        """Backend capability: native EXP/POWER/LN available in SQL."""
+        return self._db.has_math_functions
+
     # ------------------------------------------------------------ passthrough
     async def execute(
         self, sql: str, params: Any = (), *, wait: bool = True, many: bool = False
@@ -263,13 +268,15 @@ class Storage:
             or 0
         )
 
-    async def soft_delete_nodes(self, ids: Sequence[str], *, wait: bool = True) -> int | None:
+    async def soft_delete_nodes(
+        self, ids: Sequence[str], *, ts: int | None = None, wait: bool = True
+    ) -> int | None:
         ids = list(ids)
         if not ids:
             return 0
         return await self._q.execute(
             f"UPDATE nodes SET valid_until=? WHERE id IN ({_ph(ids)}) AND valid_until IS NULL",
-            (_now(), *ids),
+            (ts if ts is not None else _now(), *ids),
             wait=wait,
         )
 
@@ -806,4 +813,264 @@ class Storage:
             "INSERT OR REPLACE INTO vec_entities(entity_id, embedding) VALUES (?,?)",
             (entity_id, vec_data),
             wait=wait,
+        )
+
+    # ------------------------------------------------------------ port surface (M1)
+    # Named operations that replace raw SQL in higher layers. Every backend
+    # must implement these; callers must not use execute()/raw() directly.
+
+    async def set_status(
+        self,
+        node_id: str,
+        status: str,
+        *,
+        generator_model: str | None = None,
+        critic_model: str | None = None,
+        nli_score: float | None = None,
+        confidence: float | None = None,
+        wait: bool = True,
+    ) -> int | None:
+        """Set lifecycle status, optionally stamping provenance/NLI/confidence."""
+        sets, params = ["status=?"], [status]
+        if generator_model is not None:
+            sets.append("generator_model=?")
+            params.append(generator_model)
+        if critic_model is not None:
+            sets.append("critic_model=?")
+            params.append(critic_model)
+        if nli_score is not None:
+            sets.append("nli_score=?")
+            params.append(nli_score)
+        if confidence is not None:
+            sets.append("confidence=?")
+            params.append(confidence)
+        params.append(node_id)
+        return await self._q.execute(
+            f"UPDATE nodes SET {', '.join(sets)} WHERE id=?", tuple(params), wait=wait
+        )
+
+    async def set_nli_score(self, node_id: str, score: float, *, wait: bool = True) -> int | None:
+        return await self._q.execute(
+            "UPDATE nodes SET nli_score=? WHERE id=?", (score, node_id), wait=wait
+        )
+
+    async def confirm_node(self, node_id: str, *, wait: bool = True) -> int | None:
+        """Pin permanently: confidence=1.0, no decay, touch access."""
+        return await self._q.execute(
+            "UPDATE nodes SET confidence=1.0, decay_rate=0.0, last_accessed=? "
+            "WHERE id=? AND valid_until IS NULL",
+            (_now(), node_id),
+            wait=wait,
+        )
+
+    async def fetch_by_status(
+        self, status: str, *, unscored_only: bool = False, limit: int = 1000
+    ) -> list[dict]:
+        sql = "SELECT * FROM nodes WHERE status=? AND valid_until IS NULL"
+        params: list[Any] = [status]
+        if unscored_only:
+            sql += " AND nli_score IS NULL"
+        sql += " ORDER BY created_at LIMIT ?"
+        params.append(limit)
+        async with self._read.execute(sql, params) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def filter_canonical(self, ids: Sequence[str]) -> list[str]:
+        """Subset of ids that are canonical (legacy NULL counts as canonical)."""
+        ids = list(ids)
+        if not ids:
+            return []
+        async with self._read.execute(
+            f"SELECT id FROM nodes WHERE id IN ({_ph(ids)}) "
+            f"AND (status IS NULL OR status='canonical')",
+            ids,
+        ) as cur:
+            return [r["id"] for r in await cur.fetchall()]
+
+    async def fetch_weak_facts(self, threshold: float, limit: int = 20) -> list[dict]:
+        """Facts whose EFFECTIVE confidence (from last access) is below threshold."""
+        from memory_mcp.services.decay import DecayService
+
+        day = 86400
+        now = _now()
+        if self._db.has_math_functions:
+            async with self._read.execute(
+                """
+                    SELECT id, type, content, eff FROM (
+                        SELECT id, type, content,
+                               confidence * EXP(-decay_rate *
+                                   POWER((? - COALESCE(last_accessed, created_at)) / ?, ?)) AS eff
+                        FROM nodes
+                        WHERE type IN ('semantic','procedural','opinion')
+                          AND valid_until IS NULL
+                    ) WHERE eff < ? ORDER BY eff LIMIT ?""",
+                (now, day, settings.decay_exponent, threshold, limit),
+            ) as cur:
+                return [
+                    {
+                        "id": r["id"],
+                        "type": r["type"],
+                        "content": r["content"],
+                        "effective_confidence": round(r["eff"], 4),
+                    }
+                    for r in await cur.fetchall()
+                ]
+        async with self._read.execute(
+            """
+                SELECT id, type, content, confidence, decay_rate,
+                       created_at, last_accessed FROM nodes
+                WHERE type IN ('semantic','procedural','opinion')
+                  AND valid_until IS NULL"""
+        ) as cur:
+            rows = await cur.fetchall()
+        decay = DecayService(self)
+        out = []
+        for r in rows:
+            idle = now - (r["last_accessed"] or r["created_at"])
+            eff = decay.effective_confidence(r["confidence"], r["decay_rate"], idle)
+            if eff < threshold:
+                out.append(
+                    {
+                        "id": r["id"],
+                        "type": r["type"],
+                        "content": r["content"],
+                        "effective_confidence": round(eff, 4),
+                    }
+                )
+        out.sort(key=lambda d: d["effective_confidence"])
+        return out[:limit]
+
+    async def fetch_idle_sessions(self, cutoff: int) -> list[str]:
+        """Sessions whose newest episode is older than cutoff and not yet consolidated."""
+        async with self._read.execute(
+            """
+                SELECT n.session_id FROM nodes n
+                LEFT JOIN sessions s ON s.session_id = n.session_id
+                WHERE n.type='episodic' AND n.session_id IS NOT NULL
+                  AND n.valid_until IS NULL
+                GROUP BY n.session_id
+                HAVING MAX(n.event_time) < ?
+                   AND MAX(n.event_time) > COALESCE(s.consolidated_at, 0)""",
+            (cutoff,),
+        ) as cur:
+            return [r["session_id"] for r in await cur.fetchall()]
+
+    async def fetch_top_entities(self, *, min_mentions: int = 3, limit: int = 20) -> list[dict]:
+        async with self._read.execute(
+            "SELECT * FROM entities WHERE mention_count >= ? "
+            "ORDER BY mention_count DESC LIMIT ?",
+            (min_mentions, limit),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def update_entity_summary(
+        self, entity_id: str, summary: str, attributes: dict, *, wait: bool = True
+    ) -> int | None:
+        return await self._q.execute(
+            "UPDATE entities SET summary=?, attributes=?, last_updated=? WHERE id=?",
+            (summary, json.dumps(attributes, ensure_ascii=False), _now(), entity_id),
+            wait=wait,
+        )
+
+    async def optimize(self) -> None:
+        """Backend-specific housekeeping. No-op-safe on backends without these."""
+        await self._q.raw("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')")
+        await self._q.raw("PRAGMA wal_checkpoint(TRUNCATE)")
+        await self._q.raw("PRAGMA optimize")
+
+    async def quick_optimize(self) -> None:
+        """Light shutdown housekeeping: planner stats only, no WAL checkpoint."""
+        await self._q.raw("PRAGMA optimize")
+
+    async def record_episode(
+        self,
+        *,
+        content: str,
+        session_id: str,
+        role: str = "user",
+        entity_ids: Sequence[str] = (),
+        event_time: int | None = None,
+        wait: bool = True,
+    ) -> str:
+        """Episode node + entity links in ONE transaction. Vector arrives later."""
+        stmt, nid = self.node_stmt(
+            {
+                "type": "episodic",
+                "content": content,
+                "session_id": session_id,
+                "event_time": event_time if event_time is not None else _now(),
+                "confidence": 1.0,
+                "decay_rate": 0.0,
+                "needs_embedding": True,
+                "metadata": {"role": role},
+            }
+        )
+        stmts = [stmt] + self.link_entities_stmts(nid, entity_ids)
+        await self._q.transaction(stmts, wait=wait)
+        return nid
+
+    async def fetch_entity_names(self) -> list[dict]:
+        """Lightweight rows for the in-memory entity index."""
+        async with self._read.execute(
+            "SELECT id, name_norm, canonical_name, aliases FROM entities"
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def match_entities(self, emb: Sequence[float], k: int) -> list[dict]:
+        """Nearest entities by vector distance. Backend-specific implementation."""
+        async with self._read.execute(
+            "SELECT entity_id, distance FROM vec_entities "
+            "WHERE embedding MATCH ? AND k = ?",
+            (sqlite_vec.serialize_float32([float(x) for x in emb]), k),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def expire_weak_nodes(self, threshold: float, now: int) -> int:
+        """Soft-delete facts whose effective confidence fell below threshold.
+
+        Uses backend math functions; caller must check has_math_functions.
+        The 86400.0 divisor must match decay.DAY.
+        """
+        return (
+            await self._q.execute(
+                """
+                UPDATE nodes SET valid_until = ?
+                WHERE type IN ('semantic','procedural','opinion')
+                  AND valid_until IS NULL
+                  AND confidence * EXP(-decay_rate *
+                      POWER((? - COALESCE(last_accessed, created_at)) / ?, ?)) < ?""",
+                (now, now, 86400.0, settings.decay_exponent, threshold),
+            )
+            or 0
+        )
+
+    async def fetch_decay_candidates(self) -> list[dict]:
+        """Rows needed to compute effective confidence without backend math."""
+        async with self._read.execute(
+            """
+                SELECT id, confidence, decay_rate, created_at, last_accessed
+                FROM nodes
+                WHERE type IN ('semantic','procedural','opinion')
+                  AND valid_until IS NULL"""
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def purge_expired_nodes(self, cutoff: int) -> int:
+        """Physically delete soft-deleted nodes past the retention grace period."""
+        return (
+            await self._q.execute(
+                "DELETE FROM nodes WHERE valid_until IS NOT NULL AND valid_until < ?",
+                (cutoff,),
+            )
+            or 0
+        )
+
+    async def purge_old_episodes(self, cutoff: int) -> int:
+        """Physically delete episodes older than the episode retention window."""
+        return (
+            await self._q.execute(
+                "DELETE FROM nodes WHERE type='episodic' AND event_time < ?",
+                (cutoff,),
+            )
+            or 0
         )

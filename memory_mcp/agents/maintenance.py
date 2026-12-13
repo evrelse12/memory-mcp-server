@@ -100,16 +100,7 @@ class MaintenanceService:
     async def _consolidate_pending(self, now: int) -> dict:
         """Only sessions with NEW episodes since last consolidation (no N writes)."""
         cutoff = now - settings.session_timeout_minutes * 60
-        sql = """
-            SELECT n.session_id FROM nodes n
-            LEFT JOIN sessions s ON s.session_id = n.session_id
-            WHERE n.type='episodic' AND n.session_id IS NOT NULL
-              AND n.valid_until IS NULL
-            GROUP BY n.session_id
-            HAVING MAX(n.event_time) < ?
-               AND MAX(n.event_time) > COALESCE(s.consolidated_at, 0)"""
-        async with self._s.db.get_read_connection().execute(sql, (cutoff,)) as cur:
-            sids = [r["session_id"] for r in await cur.fetchall()]
+        sids = await self._s.fetch_idle_sessions(cutoff)
         consolidated = 0
         for sid in sids:
             since = await self._s.session_consolidated_at(sid)
@@ -129,15 +120,11 @@ class MaintenanceService:
 
         Grounding = the episodes the hypothesis was derived from (derived_from
         edges), not "same session". Logs scores for threshold calibration;
-        does not promote/reject anything yet (Phase 4).
+        does not promote/reject anything yet.
         """
         from memory_mcp.services.nli import NLIClassifier, NLIError
 
-        async with self._s.db.get_read_connection().execute(
-                "SELECT id, content, generator_model FROM nodes "
-                "WHERE status='hypothesis' AND nli_score IS NULL"
-        ) as cur:
-            hyps = await cur.fetchall()
+        hyps = await self._s.fetch_by_status("hypothesis", unscored_only=True)
         if not hyps:
             logger.info("NLI shadow: no new hypotheses to score")
             return {"scored": 0, "total": 0}
@@ -162,10 +149,7 @@ class MaintenanceService:
                         elif label == "contradiction":
                             max_contradiction = max(max_contradiction, conf)
 
-                    final_score = max_entailment - max_contradiction
-                    await self._s.execute(
-                        "UPDATE nodes SET nli_score=? WHERE id=?",
-                        (final_score, h["id"]), wait=True)
+                    await self._s.set_nli_score(h["id"], max_entailment - max_contradiction)
                     scored += 1
                 except NLIError as e:
                     logger.warning("NLI failed for hypothesis %s: %s", h["id"], e)
@@ -174,6 +158,7 @@ class MaintenanceService:
         finally:
             nli.unload()
         return {"scored": scored, "total": len(hyps)}
+
     @staticmethod
     def _validate_verdict(v, source_ids: set) -> str | None:
         """approve requires cited evidence from the grounding set; else reject/inconclusive."""
@@ -188,10 +173,7 @@ class MaintenanceService:
 
     async def _run_critic(self, now: int) -> dict:
         """Adversarial LLM verification of hypotheses; promote/reject with provenance."""
-        async with self._s.db.get_read_connection().execute(
-                "SELECT id, content, nli_score FROM nodes WHERE status='hypothesis'"
-        ) as cur:
-            hyps = await cur.fetchall()
+        hyps = await self._s.fetch_by_status("hypothesis")
         if not hyps:
             return {"approved": 0, "rejected": 0, "pending": 0, "approval_rate": None}
 
@@ -219,16 +201,13 @@ class MaintenanceService:
                 continue
             decision = self._validate_verdict(verdict, {e["id"] for e in eps})
             if decision == "approve":
-                await self._s.execute(
-                    "UPDATE nodes SET status='canonical', critic_model=?, confidence=? "
-                    "WHERE id=?",
-                    (settings.llm_model, self._calibrated_confidence(h["nli_score"]),
-                     h["id"]), wait=True)
+                await self._s.set_status(
+                    h["id"], "canonical", critic_model=settings.llm_model,
+                    confidence=self._calibrated_confidence(h["nli_score"]))
                 approved += 1
             elif decision == "reject":
-                await self._s.execute(
-                    "UPDATE nodes SET status='rejected', critic_model=? WHERE id=?",
-                    (settings.llm_model, h["id"]), wait=True)
+                await self._s.set_status(h["id"], "rejected",
+                                         critic_model=settings.llm_model)
                 rejected += 1
             else:
                 pending += 1
@@ -249,24 +228,18 @@ class MaintenanceService:
     async def _regulate(self, now: int) -> dict:
         """Pure-code regulator: NLI gate + stale-hypothesis archival (no LLM)."""
         gated_reject = gated_promote = archived = 0
-        async with self._s.db.get_read_connection().execute(
-                "SELECT id, nli_score, created_at FROM nodes WHERE status='hypothesis'"
-        ) as cur:
-            hyps = await cur.fetchall()
+        hyps = await self._s.fetch_by_status("hypothesis")
         for h in hyps:
             score = h["nli_score"]
             if score is not None and score <= settings.nli_reject_threshold:
-                await self._s.execute(
-                    "UPDATE nodes SET status='rejected', critic_model='nli-gate' "
-                    "WHERE id=?", (h["id"],), wait=True)
+                await self._s.set_status(h["id"], "rejected", critic_model="nli-gate")
                 gated_reject += 1
                 continue
             if (settings.nli_auto_promote and score is not None
                     and score >= settings.nli_promote_threshold):
-                await self._s.execute(
-                    "UPDATE nodes SET status='canonical', critic_model='nli-gate', "
-                    "confidence=? WHERE id=?",
-                    (self._calibrated_confidence(score), h["id"]), wait=True)
+                await self._s.set_status(
+                    h["id"], "canonical", critic_model="nli-gate",
+                    confidence=self._calibrated_confidence(score))
                 gated_promote += 1
                 continue
             if now - h["created_at"] > settings.hypothesis_ttl_days * 86400:
@@ -284,10 +257,7 @@ class MaintenanceService:
         return await self._decay.run_night_job(now)
 
     async def _enrich_entities(self, now: int) -> dict:
-        async with self._s.db.get_read_connection().execute("""
-                SELECT * FROM entities WHERE mention_count >= 3
-                ORDER BY mention_count DESC LIMIT 20""") as cur:
-            rows = await cur.fetchall()
+        rows = await self._s.fetch_top_entities(min_mentions=3, limit=20)
         updated = 0
         for e in rows:
             attrs = json.loads(e["attributes"] or "{}")
@@ -298,22 +268,20 @@ class MaintenanceService:
             if not nodes:
                 continue
             ctx = "\n".join(f"- {n['content'][:200]}" for n in nodes[:10])
-            prompt = f"Summarize in 2-3 sentences what is known about {e['canonical_name']}:\n{ctx}"
+            prompt = (f"Summarize in 2-3 sentences what is known about "
+                      f"{e['canonical_name']}:\n{ctx}")
             try:
                 summary = (
                     await self._c.llm.chat(
-                        [{"role": "user", "content": prompt}], max_tokens=200, temperature=0.3
-                    )
+                        [{"role": "user", "content": prompt}],
+                        max_tokens=200, temperature=0.3)
                 ).strip()[:600]
             except LLMError:
                 continue
             if not summary:
                 continue
             attrs["summary_mentions"] = e["mention_count"]
-            await self._s.execute(
-                "UPDATE entities SET summary=?, attributes=?, last_updated=? WHERE id=?",
-                (summary, json.dumps(attrs, ensure_ascii=False), now, e["id"]),
-            )
+            await self._s.update_entity_summary(e["id"], summary, attrs)
             try:
                 await self._ei.embed_entity(e["id"], f"{e['canonical_name']}. {summary}")
             except EmbeddingError:
@@ -334,7 +302,5 @@ class MaintenanceService:
                     backfilled += 1
             except EmbeddingError:
                 logger.warning("embedding backfill skipped: service unavailable")
-        await self._s.raw("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')")
-        await self._s.raw("PRAGMA wal_checkpoint(TRUNCATE)")
-        await self._s.raw("PRAGMA optimize")
+        await self._s.optimize()
         return {"backfilled": backfilled}

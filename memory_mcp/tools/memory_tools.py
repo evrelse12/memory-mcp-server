@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from collections.abc import Sequence
 
 from memory_mcp.core.storage import Storage
-from memory_mcp.services.decay import DAY, DecayService
+from memory_mcp.services.decay import DecayService
 from memory_mcp.services.embedding import EmbeddingError, EmbeddingService
 from memory_mcp.services.entity_index import EntityIndex
 from memory_mcp.services.search import SearchService
@@ -43,14 +42,7 @@ class MemoryTools:
 
     async def _canonical_ids(self, ids: list[str]) -> set[str]:
         """Ids of nodes that are not unverified LLM hypotheses."""
-        if not ids:
-            return set()
-        qs = ",".join("?" * len(ids))
-        async with self._s.db.get_read_connection().execute(
-                f"SELECT id FROM nodes WHERE id IN ({qs}) "
-                f"AND (status IS NULL OR status='canonical')",
-                tuple(ids)) as cur:
-            return {r["id"] for r in await cur.fetchall()}
+        return set(await self._s.filter_canonical(ids))
 
     async def search_memory(self, query: str, *, node_types=None,
                             time_from=None, time_to=None,
@@ -280,12 +272,7 @@ class MemoryTools:
         }
 
     async def confirm_fact(self, node_id: str) -> dict:
-        n = await self._s.execute(
-            "UPDATE nodes SET confidence=1.0, decay_rate=0.0, last_accessed=? "
-            "WHERE id=? AND valid_until IS NULL",
-            (int(time.time()), node_id),
-            wait=True,
-        )
+        n = await self._s.confirm_node(node_id)
         if not n:
             raise MemoryToolError(f"node not found or deleted: {node_id}")
         return {"status": "confirmed", "node_id": node_id}
@@ -345,58 +332,6 @@ class MemoryTools:
         }
 
     async def weak_facts(self, limit: int = 20) -> list[dict]:
-        """Facts whose EFFECTIVE confidence (from last access) is below 0.3.
+        """Facts whose EFFECTIVE confidence (from last access) is below 0.3."""
+        return await self._s.fetch_weak_facts(WEAK_THRESHOLD, limit)
 
-        SQL path when SQLite has math functions; Python fallback otherwise.
-        """
-        now = int(time.time())
-        thr = WEAK_THRESHOLD
-        if self._s.db.has_math_functions:
-            async with self._s.db.get_read_connection().execute(
-                """
-                    SELECT id, type, content, eff FROM (
-                        SELECT id, type, content,
-                               confidence * EXP(-decay_rate *
-                                   POWER((? - COALESCE(last_accessed, created_at)) / ?, ?)) AS eff
-                        FROM nodes
-                        WHERE type IN ('semantic','procedural','opinion')
-                          AND valid_until IS NULL
-                    ) WHERE eff < ? ORDER BY eff LIMIT ?""",
-                (now, DAY, self._decay_exponent(), thr, limit),
-            ) as cur:
-                return [
-                    {
-                        "id": r["id"],
-                        "type": r["type"],
-                        "content": r["content"],
-                        "effective_confidence": round(r["eff"], 4),
-                    }
-                    for r in await cur.fetchall()
-                ]
-        async with self._s.db.get_read_connection().execute("""
-                SELECT id, type, content, confidence, decay_rate,
-                       created_at, last_accessed FROM nodes
-                WHERE type IN ('semantic','procedural','opinion')
-                  AND valid_until IS NULL""") as cur:
-            rows = await cur.fetchall()
-        out = []
-        for r in rows:
-            idle = now - (r["last_accessed"] or r["created_at"])
-            eff = self._decay.effective_confidence(r["confidence"], r["decay_rate"], idle)
-            if eff < thr:
-                out.append(
-                    {
-                        "id": r["id"],
-                        "type": r["type"],
-                        "content": r["content"],
-                        "effective_confidence": round(eff, 4),
-                    }
-                )
-        out.sort(key=lambda d: d["effective_confidence"])
-        return out[:limit]
-
-    @staticmethod
-    def _decay_exponent() -> float:
-        from memory_mcp.config.settings import settings
-
-        return settings.decay_exponent

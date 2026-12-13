@@ -48,25 +48,13 @@ class HotPath:
         text = message[: settings.max_episode_chars]
         async with self._lock(session_id):
             now = int(time.time())
-            stmt, nid = self._s.node_stmt(
-                {
-                    "type": "episodic",
-                    "content": text,
-                    "session_id": session_id,
-                    "event_time": now,
-                    "confidence": 1.0,
-                    "decay_rate": 0.0,
-                    "needs_embedding": True,
-                    "metadata": {"role": role},
-                }
-            )
-            stmts = [stmt]
             # NOTE: temporal edges are not written; ordering is recovered
             # from (session_id, event_time, rid).
-            for canon in self._ei.find_in_text(text):
-                eid = await self._ei.ensure(canon)
-                stmts += self._s.link_entities_stmts(nid, [eid])
-            await self._s.transaction(stmts, wait=True)
+            eids = [await self._ei.ensure(canon)
+                    for canon in self._ei.find_in_text(text)]
+            nid = await self._s.record_episode(
+                content=text, session_id=session_id, role=role,
+                entity_ids=eids, event_time=now)
         spawn(self._embed_episode(nid, text), name=f"embed-{nid[:8]}")
         return nid
 

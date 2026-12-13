@@ -32,59 +32,31 @@ class DecayService:
     async def expire_weak(self, now_ts: int | None = None) -> int:
         now = now_ts or int(time.time())
         thr = settings.decay_threshold
-        if self._s.db.has_math_functions:
-            return (
-                await self._s.execute(
-                    """
-                UPDATE nodes SET valid_until = ?
-                WHERE type IN ('semantic','procedural','opinion')
-                  AND valid_until IS NULL
-                  AND confidence * EXP(-decay_rate *
-                      POWER((? - COALESCE(last_accessed, created_at)) / ?, ?)) < ?""",
-                    (now, now, DAY, settings.decay_exponent, thr),
-                )
-                or 0
-            )
-        async with self._s.db.get_read_connection().execute("""
-                SELECT id, confidence, decay_rate, created_at, last_accessed
-                FROM nodes
-                WHERE type IN ('semantic','procedural','opinion')
-                  AND valid_until IS NULL""") as cur:
-            rows = await cur.fetchall()
+        if self._s.has_math_functions:
+            return await self._s.expire_weak_nodes(thr, now)
+        rows = await self._s.fetch_decay_candidates()
         ids = [
             r["id"]
             for r in rows
             if self.effective_confidence(
-                r["confidence"], r["decay_rate"], now - (r["last_accessed"] or r["created_at"])
+                r["confidence"], r["decay_rate"],
+                now - (r["last_accessed"] or r["created_at"]),
             )
             < thr
         ]
         if not ids:
             return 0
-        ph = ",".join("?" for _ in ids)
-        return (
-            await self._s.execute(f"UPDATE nodes SET valid_until=? WHERE id IN ({ph})", (now, *ids))
-            or 0
-        )
+        return await self._s.soft_delete_nodes(ids, ts=now) or 0
 
     async def purge_expired(self, now_ts: int | None = None) -> int:
         """Physical delete only after a retention grace period (audit trail)."""
         now = now_ts or int(time.time())
         cutoff = now - int(settings.soft_delete_retention_days * DAY)
-        n1 = (
-            await self._s.execute(
-                "DELETE FROM nodes WHERE valid_until IS NOT NULL AND valid_until < ?", (cutoff,)
-            )
-            or 0
-        )
+        n1 = await self._s.purge_expired_nodes(cutoff)
         n2 = 0
         if settings.episode_retention_days > 0:
-            n2 = (
-                await self._s.execute(
-                    "DELETE FROM nodes WHERE type='episodic' AND event_time < ?",
-                    (now - int(settings.episode_retention_days * DAY),),
-                )
-                or 0
+            n2 = await self._s.purge_old_episodes(
+                now - int(settings.episode_retention_days * DAY)
             )
         return n1 + n2
 

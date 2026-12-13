@@ -8,8 +8,6 @@ import logging
 import re
 import unicodedata
 
-import sqlite_vec
-
 from memory_mcp.config.settings import settings
 from memory_mcp.core.storage import Storage
 from memory_mcp.core.tasks import spawn
@@ -39,11 +37,7 @@ class EntityIndex:
         self._surfaces.clear()
         self._surface_keys.clear()
         self._combined = None
-        async with self._s.db.get_read_connection().execute(
-            "SELECT id, name_norm, canonical_name, aliases FROM entities"
-        ) as cur:
-            rows = await cur.fetchall()
-        for r in rows:
+        for r in await self._s.fetch_entity_names():
             self._by_norm[r["name_norm"]] = (r["id"], r["canonical_name"])
             self._add_pattern(r["canonical_name"])
             for a in json.loads(r["aliases"] or "[]"):
@@ -94,12 +88,7 @@ class EntityIndex:
             emb = await self._emb.embed_document(name)
         except EmbeddingError:
             return None
-        async with self._s.db.get_read_connection().execute(
-            "SELECT entity_id, distance FROM vec_entities WHERE embedding MATCH ? AND k = ?",
-            (sqlite_vec.serialize_float32(emb), settings.entity_knn_k),
-        ) as cur:
-            rows = await cur.fetchall()
-        for r in rows:
+        for r in await self._s.match_entities(emb, settings.entity_knn_k):
             if 1.0 - r["distance"] ** 2 / 2.0 >= settings.entity_match_threshold:
                 return r["entity_id"]
         return None
