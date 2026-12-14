@@ -57,19 +57,10 @@ class WriteQueue:
         *,
         wait: bool = True,
         many: bool = False,
-        fetch: bool = False,
-    ) -> int | list[dict] | None:
-        """Execute SQL query.
-        
-        If fetch=True, executes on read connection and returns results.
-        Otherwise queues for background write execution.
-        """
-        if fetch:
-            # Synchronous fetch: execute immediately on read connection
-            cursor = await self._conn.execute(sql, params)
-            rows = await cursor.fetchall()
-            return [dict(row) for row in rows]
-        
+    ) -> int | None:
+        fut = await self._enqueue([(sql, params)], wait=wait, many=many, raw=False)
+        return await fut if fut else None
+
         # Background write: queue for execution
         fut = await self._enqueue([(sql, params)], wait=wait, many=many, raw=False)
         return await fut if fut else None

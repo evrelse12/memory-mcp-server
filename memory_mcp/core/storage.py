@@ -86,19 +86,9 @@ class Storage:
 
     # ------------------------------------------------------------ passthrough
     async def execute(
-        self,
-        sql: str,
-        params: Any = (),
-        *,
-        wait: bool = True,
-        many: bool = False,
-        fetch: bool = False,
-    ) -> int | list[dict] | None:
-        """Execute SQL via write queue.
-        
-        If fetch=True, returns list of dicts. Otherwise returns row count or None.
-        """
-        return await self._q.execute(sql, params, wait=wait, many=many, fetch=fetch)
+        self, sql: str, params: Any = (), *, wait: bool = True, many: bool = False
+    ) -> int | None:
+        return await self._q.execute(sql, params, wait=wait, many=many)
 
     async def transaction(
         self, stmts: Sequence[tuple[str, Any]], *, wait: bool = True, many: bool = False
