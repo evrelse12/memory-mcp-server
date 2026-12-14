@@ -3,6 +3,9 @@
 
 Final ranking multiplies the RRF score by effective confidence measured from
 LAST ACCESS (falls back to created_at), so recently used facts stay on top.
+
+Channel SQL lives in the RetrievalPort adapter; this service owns query
+tokenization, fusion and decay weighting.
 """
 
 from __future__ import annotations
@@ -16,9 +19,11 @@ from collections.abc import Sequence
 
 import sqlite_vec
 
+from memory_mcp.adapters.retrieval_sqlite import SqliteRetrieval
 from memory_mcp.config.settings import settings
 from memory_mcp.core.storage import Storage
 from memory_mcp.core.tasks import spawn
+from memory_mcp.ports.retrieval import NodeFilter, RetrievalPort
 from memory_mcp.services.decay import DecayService
 from memory_mcp.services.embedding import EmbeddingError, EmbeddingService
 from memory_mcp.services.entity_index import EntityIndex
@@ -28,121 +33,21 @@ logger = logging.getLogger(__name__)
 TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 CYR_RE = re.compile(r"[а-яё]")
 STOPWORDS_EN = {
-    "the",
-    "a",
-    "an",
-    "and",
-    "or",
-    "of",
-    "to",
-    "in",
-    "on",
-    "for",
-    "is",
-    "are",
-    "was",
-    "were",
-    "what",
-    "where",
-    "when",
-    "who",
-    "how",
-    "why",
-    "do",
-    "does",
-    "did",
-    "i",
-    "you",
-    "my",
-    "me",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "are",
+    "was", "were", "what", "where", "when", "who", "how", "why", "do", "does",
+    "did", "i", "you", "my", "me",
 }
 STOPWORDS_RU = {
-    "что",
-    "как",
-    "где",
-    "когда",
-    "почему",
-    "зачем",
-    "кто",
-    "какой",
-    "какая",
-    "какие",
-    "это",
-    "этот",
-    "эта",
-    "эти",
-    "тот",
-    "там",
-    "тут",
-    "здесь",
-    "все",
-    "весь",
-    "вся",
-    "еще",
-    "уже",
-    "или",
-    "если",
-    "чтобы",
-    "тоже",
-    "также",
-    "потому",
-    "поэтому",
-    "очень",
-    "можно",
-    "нужно",
-    "надо",
-    "был",
-    "была",
-    "было",
-    "были",
-    "будет",
-    "будут",
-    "есть",
-    "нет",
-    "меня",
-    "мне",
-    "мой",
-    "моя",
-    "мое",
-    "мои",
-    "твой",
-    "твоя",
-    "свой",
-    "своя",
-    "свое",
-    "свои",
-    "него",
-    "нее",
-    "них",
-    "ему",
-    "ей",
-    "ими",
-    "вас",
-    "вам",
-    "вами",
-    "нас",
-    "нам",
-    "нами",
-    "тебя",
-    "тебе",
-    "тобой",
-    "при",
-    "про",
-    "под",
-    "над",
-    "без",
-    "для",
-    "через",
-    "после",
-    "перед",
-    "между",
-    "только",
-    "даже",
-    "вот",
-    "ну",
-    "да",
-    "не",
-    "ни",
+    "что", "как", "где", "когда", "почему", "зачем", "кто", "какой", "какая",
+    "какие", "это", "этот", "эта", "эти", "тот", "там", "тут", "здесь", "все",
+    "весь", "вся", "еще", "уже", "или", "если", "чтобы", "тоже", "также",
+    "потому", "поэтому", "очень", "можно", "нужно", "надо", "был", "была",
+    "было", "были", "будет", "будут", "есть", "нет", "меня", "мне", "мой",
+    "моя", "мое", "мои", "твой", "твоя", "свой", "своя", "свое", "свои",
+    "него", "нее", "них", "ему", "ей", "ими", "вас", "вам", "вами", "нас",
+    "нам", "нами", "тебя", "тебе", "тобой", "при", "про", "под", "над",
+    "без", "для", "через", "после", "перед", "между", "только", "даже",
+    "вот", "ну", "да", "не", "ни",
 }
 
 
@@ -160,11 +65,13 @@ def build_fts_query(text: str) -> str:
 
 
 class SearchService:
-    def __init__(self, storage: Storage, embedding: EmbeddingService, entity_index: EntityIndex):
+    def __init__(self, storage: Storage, embedding: EmbeddingService, entity_index: EntityIndex,
+                 retrieval: RetrievalPort | None = None):
         self._s = storage
         self._emb = embedding
         self._ei = entity_index
         self._decay = DecayService(storage)
+        self._r = retrieval or SqliteRetrieval(storage.db)
 
     # ---------------------------------------------------------- public API
     async def search(
@@ -330,8 +237,9 @@ class SearchService:
             merged += 1
         return {"checked": len(rows), "merged": merged}
 
-    # ---------------------------------------------------------- channels
+    # ---------------------------------------------------------- filters
     def _filters(self, node_types, time_from, time_to, include_episodes):
+        """Legacy SQL WHERE builder. Still used by dedupe_candidate (b3 removes it)."""
         clauses, params = [], []
         types = (
             list(node_types)
@@ -351,20 +259,23 @@ class SearchService:
             params.append(time_to)
         return " AND ".join(clauses), params
 
+    @staticmethod
+    def _flt(node_types, t_from, t_to, include_episodes) -> NodeFilter:
+        """Structured filter for the retrieval port (same semantics as _filters)."""
+        types = (
+            tuple(node_types) if node_types
+            else ("semantic", "procedural", "opinion")
+            + (("episodic",) if include_episodes else ())
+        )
+        return NodeFilter(types=types, time_from=t_from, time_to=t_to)
+
+    # ---------------------------------------------------------- channels
     async def _fts(self, query, node_types, t_from, t_to, include_episodes):
         fts_q = build_fts_query(query)
         if not fts_q:
             return []
-        where, params = self._filters(node_types, t_from, t_to, include_episodes)
-        # rowid works with or without the explicit rid column
-        sql = f"""
-            SELECT n.id, bm25(nodes_fts) AS rank
-            FROM nodes_fts f JOIN nodes n ON n.rowid = f.rowid
-            WHERE nodes_fts MATCH ? AND {where}
-            ORDER BY rank LIMIT 40"""
-        async with self._s.db.get_read_connection().execute(sql, (fts_q, *params)) as cur:
-            rows = await cur.fetchall()
-        return [(r["id"], -r["rank"]) for r in rows]
+        return await self._r.fts_search(
+            fts_q, self._flt(node_types, t_from, t_to, include_episodes), limit=40)
 
     async def _vec(self, query, node_types, t_from, t_to, include_episodes):
         try:
@@ -372,38 +283,16 @@ class SearchService:
         except EmbeddingError:
             logger.warning("embedding unavailable, FTS-only mode")
             return []
-        where, params = self._filters(node_types, t_from, t_to, include_episodes)
         # Overfetch: the type/valid_until filter runs AFTER KNN, and episodes
         # share vec_nodes — a small k could be all episodes. Brute-force scan
         # makes a larger k cheap.
         k = min(settings.knn_k * settings.vec_overfetch, 10000)
-        sql = f"""
-            SELECT n.id, v.distance FROM (
-                SELECT node_id, distance FROM vec_nodes
-                WHERE embedding MATCH ? AND k = ?
-            ) v JOIN nodes n ON n.id = v.node_id
-            WHERE {where} ORDER BY v.distance LIMIT 40"""
-        async with self._s.db.get_read_connection().execute(
-            sql, (sqlite_vec.serialize_float32([float(x) for x in emb]), k, *params)
-        ) as cur:
-            rows = await cur.fetchall()
-        return [(r["id"], 1.0 - r["distance"] ** 2 / 2.0) for r in rows]
+        return await self._r.knn_nodes(
+            emb, self._flt(node_types, t_from, t_to, include_episodes), k=k, limit=40)
 
     async def _graph(self, seeds: list[str], node_types) -> list[tuple[str, float]]:
-        if not seeds:
-            return []
-        ph = ",".join("?" for _ in seeds)
-        sql = f"""
-            SELECT n.id, MAX(e.weight) AS w FROM edges e
-            JOIN nodes n ON n.id = CASE WHEN e.source_id IN ({ph})
-                                        THEN e.target_id ELSE e.source_id END
-            WHERE (e.source_id IN ({ph}) OR e.target_id IN ({ph}))
-              AND e.valid_until IS NULL AND n.valid_until IS NULL
-              AND n.type != 'episodic'
-            GROUP BY n.id ORDER BY w DESC LIMIT 20"""
-        async with self._s.db.get_read_connection().execute(sql, (*seeds, *seeds, *seeds)) as cur:
-            rows = await cur.fetchall()
-        return [(r["id"], r["w"]) for r in rows]
+        # node_types kept for call-site compatibility; the adapter excludes episodes.
+        return await self._r.graph_neighbors(seeds, limit=20)
 
     async def _entity(self, query: str, node_types) -> list[tuple[str, float]]:
         hits = []
