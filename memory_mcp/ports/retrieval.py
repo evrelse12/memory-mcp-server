@@ -2,7 +2,8 @@
 """Retrieval port: the backend-specific half of hybrid search.
 
 Query tokenization, RRF fusion and confidence weighting stay in SearchService;
-only channel queries and raw vector access live behind this port.
+only channel queries and raw vector access live behind this port. Query SYNTAX
+is backend-specific, so channels receive tokens, not a rendered query string.
 """
 from __future__ import annotations
 
@@ -25,9 +26,10 @@ class RetrievalPort(Protocol):
     """Channel queries return (node_id, score) pairs, higher score is better."""
 
     async def fts_search(
-        self, fts_query: str, flt: NodeFilter, *, limit: int = 40
+        self, tokens: Sequence[str], flt: NodeFilter, *, limit: int = 40
     ) -> list[tuple[str, float]]:
-        """Lexical channel. fts_query is already built by the service."""
+        """Lexical channel. Tokens are already stemmed by the service; the
+        backend renders its own query syntax (FTS5 MATCH / to_tsquery)."""
         ...
 
     async def knn_nodes(

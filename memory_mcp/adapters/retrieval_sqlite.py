@@ -43,10 +43,12 @@ class SqliteRetrieval:
 
     # ------------------------------------------------------------ channels
     async def fts_search(
-        self, fts_query: str, flt: NodeFilter, *, limit: int = 40
+        self, tokens: Sequence[str], flt: NodeFilter, *, limit: int = 40
     ) -> list[tuple[str, float]]:
-        if not fts_query:
+        toks = list(tokens)
+        if not toks:
             return []
+        fts_query = " OR ".join(f'"{t}"*' for t in toks)
         where, params = self._where(flt)
         # rowid works with or without the explicit rid column
         sql = f"""

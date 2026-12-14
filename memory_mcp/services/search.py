@@ -47,8 +47,8 @@ STOPWORDS_RU = {
     "вот", "ну", "да", "не", "ни",
 }
 
-
-def build_fts_query(text: str) -> str:
+def build_fts_tokens(text: str) -> list[str]:
+    """Portable part: tokenize, drop stopwords, crude RU stem. No query syntax."""
     seen, toks = set(), []
     for t in TOKEN_RE.findall(text.casefold()):
         t = t.replace("ё", "е")
@@ -58,8 +58,12 @@ def build_fts_query(text: str) -> str:
             t = t[: max(4, len(t) - 2)]  # crude RU stem: prefix covers word forms
         seen.add(t)
         toks.append(t)
-    return " OR ".join(f'"{t}"*' for t in toks[:12])
+    return toks[:12]
 
+
+def build_fts_query(text: str) -> str:
+    """FTS5 MATCH syntax. Kept for callers/tests; backends render their own."""
+    return " OR ".join(f'"{t}"*' for t in build_fts_tokens(text))
 
 class SearchService:
     def __init__(self, storage: Storage, embedding: EmbeddingService, entity_index: EntityIndex,
@@ -229,11 +233,11 @@ class SearchService:
 
     # ---------------------------------------------------------- channels
     async def _fts(self, query, node_types, t_from, t_to, include_episodes):
-        fts_q = build_fts_query(query)
-        if not fts_q:
+        tokens = build_fts_tokens(query)
+        if not tokens:
             return []
         return await self._r.fts_search(
-            fts_q, self._flt(node_types, t_from, t_to, include_episodes), limit=40)
+            tokens, self._flt(node_types, t_from, t_to, include_episodes), limit=40)
 
     async def _vec(self, query, node_types, t_from, t_to, include_episodes):
         try:
