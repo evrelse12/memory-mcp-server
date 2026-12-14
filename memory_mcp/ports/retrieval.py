@@ -1,85 +1,53 @@
-"""SearchPort abstraction: backend-specific SQL stays here.
+# memory_mcp/ports/retrieval.py
+"""Retrieval port: the backend-specific half of hybrid search.
 
-The core (SearchService) works with this Protocol; SQLite implementation lives
-in adapters/search_sqlite.py, Postgres will come later.
+Query tokenization, RRF fusion and confidence weighting stay in SearchService;
+only channel queries and raw vector access live behind this port.
 """
+from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 
 @dataclass(frozen=True)
-class SearchFilters:
-    """Structured filters for search queries (backend-agnostic)."""
-    node_types: tuple[str, ...] | None = None
+class NodeFilter:
+    """Structured node selection. Each backend renders its own WHERE clause."""
+
+    types: tuple[str, ...] = ("semantic", "procedural", "opinion")
     time_from: int | None = None
     time_to: int | None = None
-    include_episodes: bool = False
-    exclude_ids: tuple[str, ...] = ()
+    exclude_id: str | None = None
 
 
-@runtime_checkable
-class SearchPort(Protocol):
-    """Backend-agnostic search interface.
-    
-    Implementations: SQLite (current), Postgres (M2).
-    All methods return plain dicts, not sqlite.Row or asyncpg.Record.
-    """
+class RetrievalPort(Protocol):
+    """Channel queries return (node_id, score) pairs, higher score is better."""
 
     async def fts_search(
-        self,
-        query: str,
-        filters: SearchFilters,
-        limit: int = 40,
-    ) -> list[dict[str, str | float]]:
-        """Full-text search using backend-specific FTS engine.
-        
-        Returns list of {id, score} dicts sorted by score desc.
-        """
+        self, fts_query: str, flt: NodeFilter, *, limit: int = 40
+    ) -> list[tuple[str, float]]:
+        """Lexical channel. fts_query is already built by the service."""
         ...
 
-    async def knn_search(
-        self,
-        embedding: list[float],
-        k: int,
-        filters: SearchFilters,
-        overfetch: int = 10,
-    ) -> list[dict[str, str | float]]:
-        """Vector similarity search using backend-specific KNN.
-        
-        Returns list of {id, score} dicts sorted by score desc.
-        Score is cosine similarity in [0, 1].
-        """
+    async def knn_nodes(
+        self, emb: Sequence[float], flt: NodeFilter, *, k: int, limit: int = 40
+    ) -> list[tuple[str, float]]:
+        """Dense channel. Score is cosine similarity (vectors are L2-normalized)."""
         ...
 
-    async def graph_expansion(
-        self,
-        seed_ids: list[str],
-        limit: int = 20,
-    ) -> list[dict[str, str | float]]:
-        """One-hop graph expansion: fetch neighbors of seed nodes.
-        
-        Returns list of {id, score} dicts sorted by score desc.
-        Score is max edge weight to any seed.
-        """
+    async def graph_neighbors(
+        self, seeds: Sequence[str], *, limit: int = 20
+    ) -> list[tuple[str, float]]:
+        """One-hop expansion over live edges; score = max edge weight."""
         ...
 
-    async def fetch_nodes(self, ids: list[str]) -> list[dict]:
-        """Batch fetch nodes by ID."""
+    async def get_node_vector(self, node_id: str) -> list[float] | None:
+        """Stored embedding, or None when the node has no vector yet."""
         ...
 
-    async def fetch_entities(self, ids: list[str]) -> list[dict]:
-        """Batch fetch entities by ID."""
-        ...
-
-    async def fetch_entity_embeddings(self, entity_id: str) -> list[list[float]]:
-        """Fetch all embeddings for an entity (may be multiple if re-embedded)."""
-        ...
-
-    async def fetch_nodes_by_session(
-        self,
-        session_id: str,
-        since_ts: int | None = None,
+    async def fetch_recent_facts(
+        self, types: Sequence[str], *, limit: int
     ) -> list[dict]:
-        """Fetch episodes from a session, optionally filtered by timestamp."""
+        """Newest live facts of the given types (retro-dedup sweep)."""
         ...

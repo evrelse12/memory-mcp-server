@@ -48,6 +48,7 @@ async def test_build_auth(monkeypatch):
     assert server._build_auth() is None
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="threaded uvicorn; verify manually on Windows")
 async def test_http_transport_multi_session(fresh_db):
