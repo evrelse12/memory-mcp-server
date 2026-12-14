@@ -20,18 +20,18 @@ def spawn(coro, *, name: str | None = None) -> asyncio.Task:
 
 
 async def drain(timeout: float = 5.0) -> None:
-    """Wait for all background tasks to finish, with a timeout."""
-    if _TASKS:
-        tasks = set(_TASKS)
-        try:
-            await asyncio.wait(tasks, timeout=timeout)
-        except Exception:
-            pass
-        # Cancel any remaining tasks
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-                try:
-                    await asyncio.wait_for(task, timeout=1)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
+    """Wait for THIS loop's background tasks, then cancel the stragglers.
+
+    The registry is module-global, so it can hold tasks owned by other event
+    loops (threaded uvicorn in tests). Awaiting or cancelling those from here
+    is not thread-safe, so they are filtered out.
+    """
+    loop = asyncio.get_running_loop()
+    tasks = {t for t in set(_TASKS) if t.get_loop() is loop and not t.done()}
+    if not tasks:
+        return
+    _, pending = await asyncio.wait(tasks, timeout=timeout)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.wait(pending, timeout=1.0)
