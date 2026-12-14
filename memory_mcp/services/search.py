@@ -1,11 +1,11 @@
 # services/search.py
-"""Hybrid retrieval: FTS5 (OR) + sqlite-vec KNN + anchored graph + entities, RRF.
+"""Hybrid retrieval: lexical + dense + anchored graph + entities, fused with RRF.
 
 Final ranking multiplies the RRF score by effective confidence measured from
 LAST ACCESS (falls back to created_at), so recently used facts stay on top.
 
-Channel SQL lives in the RetrievalPort adapter; this service owns query
-tokenization, fusion and decay weighting.
+All backend-specific SQL lives in the RetrievalPort adapter; this service owns
+query tokenization, fusion, decay weighting and dedup policy.
 """
 
 from __future__ import annotations
@@ -13,11 +13,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import struct
 import time
 from collections.abc import Sequence
-
-import sqlite_vec
 
 from memory_mcp.adapters.retrieval_sqlite import SqliteRetrieval
 from memory_mcp.config.settings import settings
@@ -127,7 +124,7 @@ class SearchService:
         out = out[:limit]
 
         # Reinforcement is a WRITE: run it in the background so a failed or
-        # slow write (e.g. SQLite without LN()) can never kill the search.
+        # slow write can never kill the search.
         spawn(self._safe_access([d["id"] for d in out]), name="access-nodes")
         return out
 
@@ -150,11 +147,10 @@ class SearchService:
 
         Returns ('skip' | 'conflict' | 'insert', existing_node_or_None).
         Pass emb= when the caller already embedded the text to avoid a
-        second HTTP round-trip per fact.
+        second round-trip per fact.
 
-        KNN overfetches (dedup_knn_k): episodes share vec_nodes, so a small k
-        could be entirely filled with episodes and miss the duplicate fact.
-        sqlite-vec is brute-force, so a large k is essentially free.
+        KNN overfetches (dedup_knn_k): episodes share the vector index, so a
+        small k could be entirely filled with episodes and miss the duplicate.
         """
         thr = threshold if threshold is not None else settings.dedup_similarity_threshold
         if emb is None:
@@ -163,30 +159,24 @@ class SearchService:
             except EmbeddingError:
                 return "insert", None
 
-        where, params = self._filters(node_types, None, None, False)
-        if exclude_id:
-            where += " AND n.id != ?"
-            params.append(exclude_id)
-        sql = f"""
-            SELECT n.id, n.content, n.type, n.decay_rate, v.distance FROM (
-                SELECT node_id, distance FROM vec_nodes
-                WHERE embedding MATCH ? AND k = ?
-            ) v JOIN nodes n ON n.id = v.node_id
-            WHERE {where} ORDER BY v.distance LIMIT 1"""
-        async with self._s.db.get_read_connection().execute(
-            sql,
-            (sqlite_vec.serialize_float32([float(x) for x in emb]), settings.dedup_knn_k, *params),
-        ) as cur:
-            row = await cur.fetchone()
-        if not row:
+        hits = await self._r.knn_nodes(
+            emb,
+            NodeFilter(types=tuple(node_types), exclude_id=exclude_id),
+            k=settings.dedup_knn_k,
+            limit=1,
+        )
+        if not hits:
             return "insert", None
-        # embeddings are L2-normalized, so cosine == 1 - d^2 / 2
-        sim = 1.0 - row["distance"] ** 2 / 2.0
+        nid, sim = hits[0]
+        rows = await self._s.fetch_nodes([nid])
+        if not rows:
+            return "insert", None
+        r = rows[0]
         info = {
-            "id": row["id"],
-            "content": row["content"],
-            "type": row["type"],
-            "decay_rate": row["decay_rate"],
+            "id": r["id"],
+            "content": r["content"],
+            "type": r["type"],
+            "decay_rate": r["decay_rate"],
         }
         if sim >= thr:
             return "skip", info
@@ -197,33 +187,22 @@ class SearchService:
     async def sweep_duplicates(self, limit: int | None = None) -> dict:
         """Facts stored while the embedder was down never got deduped — fix that.
 
-        Vectors are read back from vec_nodes via point lookups (vec0 does not
-        support full scans without MATCH), so no re-embedding happens here.
-        Keeper = pinned fact if any, else the older one. Same-type only.
+        Vectors are read back from the index via point lookups, so no
+        re-embedding happens here. Keeper = pinned fact if any, else the older
+        one. Same-type only.
         """
         limit = settings.dedup_sweep_limit if limit is None else limit
         if limit <= 0:
             return {"checked": 0, "merged": 0}
-        async with self._s.db.get_read_connection().execute(
-            """
-                SELECT id, content, type, decay_rate FROM nodes
-                WHERE type IN ('semantic','procedural','opinion')
-                  AND valid_until IS NULL
-                ORDER BY rid DESC LIMIT ?""",
-            (limit,),
-        ) as cur:
-            rows = [dict(r) for r in await cur.fetchall()]
+        rows = await self._r.fetch_recent_facts(
+            ("semantic", "procedural", "opinion"), limit=limit)
         merged = 0
         for r in rows:
             if await self._s.get_node(r["id"]) is None:
                 continue  # already merged earlier in this sweep
-            async with self._s.db.get_read_connection().execute(
-                "SELECT embedding FROM vec_nodes WHERE node_id = ?", (r["id"],)
-            ) as cur:
-                vrow = await cur.fetchone()
-            if vrow is None:
+            emb = await self._r.get_node_vector(r["id"])
+            if emb is None:
                 continue  # not embedded yet
-            emb = struct.unpack(f"<{settings.embedding_dim}f", vrow["embedding"])
             action, existing = await self.dedupe_candidate(
                 r["content"], emb=emb, exclude_id=r["id"], node_types=(r["type"],)
             )
@@ -238,30 +217,9 @@ class SearchService:
         return {"checked": len(rows), "merged": merged}
 
     # ---------------------------------------------------------- filters
-    def _filters(self, node_types, time_from, time_to, include_episodes):
-        """Legacy SQL WHERE builder. Still used by dedupe_candidate (b3 removes it)."""
-        clauses, params = [], []
-        types = (
-            list(node_types)
-            if node_types
-            else (
-                ["semantic", "procedural", "opinion"] + (["episodic"] if include_episodes else [])
-            )
-        )
-        clauses.append(f"type IN ({','.join('?' for _ in types)})")
-        params += types
-        clauses.append("valid_until IS NULL")
-        if time_from:
-            clauses.append("event_time >= ?")
-            params.append(time_from)
-        if time_to:
-            clauses.append("event_time <= ?")
-            params.append(time_to)
-        return " AND ".join(clauses), params
-
     @staticmethod
     def _flt(node_types, t_from, t_to, include_episodes) -> NodeFilter:
-        """Structured filter for the retrieval port (same semantics as _filters)."""
+        """Structured filter for the retrieval port."""
         types = (
             tuple(node_types) if node_types
             else ("semantic", "procedural", "opinion")
@@ -284,8 +242,7 @@ class SearchService:
             logger.warning("embedding unavailable, FTS-only mode")
             return []
         # Overfetch: the type/valid_until filter runs AFTER KNN, and episodes
-        # share vec_nodes — a small k could be all episodes. Brute-force scan
-        # makes a larger k cheap.
+        # share the vector index — a small k could be all episodes.
         k = min(settings.knn_k * settings.vec_overfetch, 10000)
         return await self._r.knn_nodes(
             emb, self._flt(node_types, t_from, t_to, include_episodes), k=k, limit=40)
