@@ -1,5 +1,5 @@
 # tests/contract/test_retrieval_contract.py
-"""Contract for RetrievalPort. Runs on SQLite now; Postgres adapter joins later.
+"""Contract for RetrievalPort. Runs on SQLite now; Postgres joins in M2.3.
 
 Only port methods are used here — no SQL. The same suite must pass unchanged
 against any backend that implements RetrievalPort.
@@ -20,6 +20,12 @@ def _vec() -> list[float]:
 
 @pytest.fixture
 def retrieval(store):
+    if type(store).__module__.startswith("memory_mcp.adapters.pg"):
+        try:
+            from memory_mcp.adapters.pg.retrieval import PgRetrieval
+        except ImportError:
+            pytest.skip("PgRetrieval not implemented yet (M2.3)")
+        return PgRetrieval(store.pool)
     return SqliteRetrieval(store.db)
 
 
@@ -92,6 +98,7 @@ async def test_node_vector_roundtrip(store, retrieval):
     assert got is not None
     assert len(got) == settings.embedding_dim
     assert got[0] == pytest.approx(1.0, abs=1e-6)
+
 
 @pytest.mark.asyncio
 async def test_recent_facts_newest_first(store, retrieval):
