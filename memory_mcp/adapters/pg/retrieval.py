@@ -88,8 +88,18 @@ class PgRetrieval:
             ) v JOIN nodes n ON n.id = v.node_id
             WHERE {where}
             ORDER BY v.distance LIMIT {lim}"""
+        # HNSW is approximate. Measured (2000 random vectors, dim=256, k=512):
+        #   ef_search=40  -> 512 rows, recall 0.959
+        #   ef_search=100 -> 512 rows, recall 0.984
+        #   ef_search=512 -> 512 rows, recall 0.996
+        # Row count is NOT affected; WHICH neighbours come back is. Dedup needs
+        # the real top-k, so raise ef_search to k for this statement only.
+        # pgvector caps ef_search at 1000. Recall stays <1.0 — sqlite-vec is exact.
+        ef = min(max(k, 40), 1000)
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(sql, *q.params)
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL hnsw.ef_search = {ef}")
+                rows = await conn.fetch(sql, *q.params)
         return [(r["id"], r["score"]) for r in rows]
 
     async def graph_neighbors(
