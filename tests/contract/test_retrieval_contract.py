@@ -113,3 +113,23 @@ async def test_recent_facts_newest_first(store, retrieval):
     assert [r["id"] for r in both][:2] == [new, old]
 
     assert await retrieval.fetch_recent_facts(("semantic",), limit=0) == []
+
+@pytest.mark.asyncio
+async def test_fts_english_morphology_parity(store, retrieval):
+    """Query 'drinks' must find a document containing 'drink'.
+
+    SQLite FTS5 porter stems both sides. Postgres keeps a 'simple' index and
+    stems the QUERY with the 'english' config to match. Measured, not assumed.
+    """
+    nid = await store.create_fact(content="User drink oat milk", node_type="semantic")
+    hits = await retrieval.fts_search(["drinks"], NodeFilter())
+    assert nid in [i for i, _ in hits]
+
+
+@pytest.mark.asyncio
+async def test_fts_russian_prefix_parity(store, retrieval):
+    """The 'english' query config must not mangle Cyrillic tokens."""
+    nid = await store.create_fact(content="Пользователь работает в Яндексе",
+                                  node_type="semantic")
+    hits = await retrieval.fts_search(["работа"], NodeFilter())
+    assert nid in [i for i, _ in hits]

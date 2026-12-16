@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     db_path: Path | None = None
     log_path: Path | None = None
 
+    # --- Storage backend ---
+    backend: Literal["sqlite", "postgres"] = "sqlite"
+    pg_dsn: str | None = None
+    pg_pool_min: int = Field(default=1, ge=1)
+    pg_pool_max: int = Field(default=10, ge=1)
+
     # --- Transport ---
     transport: Literal["stdio", "http"] = "stdio"
     http_host: str = "127.0.0.1"

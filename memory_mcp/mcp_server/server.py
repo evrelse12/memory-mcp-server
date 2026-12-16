@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
 from logging.handlers import RotatingFileHandler
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastmcp import FastMCP
@@ -33,6 +33,10 @@ from memory_mcp.services.hot_path import HotPath
 from memory_mcp.services.search import SearchService
 from memory_mcp.tools.memory_tools import MemoryToolError, MemoryTools
 
+if TYPE_CHECKING:  # pragma: no cover - typing only, keeps asyncpg optional
+    from memory_mcp.adapters.pg.database import PgDatabase
+    from memory_mcp.adapters.pg.store import PgStore
+
 logger = logging.getLogger(__name__)
 
 # Short on purpose: small models follow few crisp rules better than long essays.
@@ -47,9 +51,9 @@ SERVER_INSTRUCTIONS = (
 
 @dataclass
 class AppContext:
-    db: Database
-    queue: WriteQueue
-    storage: Storage
+    db: Database | PgDatabase
+    queue: WriteQueue | None          # None on Postgres: MVCC, no single-writer queue
+    storage: Storage | PgStore
     embedding: EmbeddingService
     entity_index: EntityIndex
     hot_path: HotPath
@@ -63,19 +67,39 @@ class AppContext:
 ctx: AppContext | None = None
 
 async def build_context() -> AppContext:
-    db = Database()
-    await db.initialize()
-    queue = WriteQueue(db.take_write_connection())
-    await queue.start()
-    storage = Storage(db, queue)
-    await storage.ensure_vec_triggers()
+    if settings.backend == "postgres":
+        if not settings.pg_dsn:
+            raise RuntimeError("MEMORY_BACKEND=postgres requires MEMORY_PG_DSN")
+        from memory_mcp.adapters.pg.database import PgDatabase
+        from memory_mcp.adapters.pg.retrieval import PgRetrieval
+        from memory_mcp.adapters.pg.store import PgStore
+
+        db = PgDatabase(settings.pg_dsn,
+                        embedding_dim=settings.embedding_dim,
+                        embedding_model=settings.embedding_model,
+                        min_size=settings.pg_pool_min,
+                        max_size=settings.pg_pool_max)
+        await db.initialize()
+        queue = None
+        storage = PgStore(db)
+        # PgStore has no .db — retrieval MUST be passed explicitly
+        retrieval = PgRetrieval(db.pool)
+    else:
+        db = Database()
+        await db.initialize()
+        queue = WriteQueue(db.take_write_connection())
+        await queue.start()
+        storage = Storage(db, queue)
+        await storage.ensure_vec_triggers()   # vec0 does not cascade; PG uses FK
+        retrieval = None                      # SearchService builds SqliteRetrieval
+    logger.info("storage backend: %s", settings.backend)
 
     embedding = EmbeddingService()
     entity_index = EntityIndex(storage, embedding)
     await entity_index.load()
 
     hot_path = HotPath(storage, embedding, entity_index)
-    search = SearchService(storage, embedding, entity_index)
+    search = SearchService(storage, embedding, entity_index, retrieval)
     decay = DecayService(storage)
     consolidator = Consolidator(storage, search, embedding, entity_index)
     maintenance = MaintenanceService(storage, consolidator, decay, embedding,
@@ -109,23 +133,24 @@ async def teardown(app: AppContext | None) -> None:
     # 2. Drain background tasks
     try:
         await asyncio.wait_for(drain_tasks(timeout=3), timeout=5)
-    except (asyncio.TimeoutError, Exception):
+    except Exception:
         pass
-    # 3. PRAGMA optimize BEFORE stopping the queue (it needs a live connection)
+    # 3. Planner stats BEFORE closing connections (needs a live connection)
     try:
         await asyncio.wait_for(app.storage.quick_optimize(), timeout=2)
-    except (asyncio.TimeoutError, Exception):
+    except Exception:
         pass
-    # 4. Flush WriteQueue
-    try:
-        await asyncio.wait_for(app.queue.stop(timeout=3), timeout=5)
-    except (asyncio.TimeoutError, Exception):
-        pass
+    # 4. Flush WriteQueue (SQLite only)
+    if app.queue is not None:
+        try:
+            await asyncio.wait_for(app.queue.stop(timeout=3), timeout=5)
+        except Exception:
+            pass
     # 5. Close services
     for svc in (app.embedding, app.consolidator, app.db):
         try:
             await asyncio.wait_for(svc.close(), timeout=2)
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             pass
 
 # Single-flight protection for concurrent signals

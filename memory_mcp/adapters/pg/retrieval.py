@@ -56,10 +56,13 @@ class PgRetrieval:
         tq = q.add(tsquery)
         where = self._where(flt, q)
         lim = q.add(limit)
+        # Index stays 'simple' (the service already stems RU). Query uses
+        # 'english' so English morphology matches SQLite's porter tokenizer.
+        # Measured: 'drinks' finds 'drink'; 'english' leaves Cyrillic intact.
         sql = f"""
-            SELECT n.id, ts_rank_cd(n.content_tsv, to_tsquery('simple', {tq})) AS score
+            SELECT n.id, ts_rank_cd(n.content_tsv, to_tsquery('english', {tq})) AS score
             FROM nodes n
-            WHERE n.content_tsv @@ to_tsquery('simple', {tq}) AND {where}
+            WHERE n.content_tsv @@ to_tsquery('english', {tq}) AND {where}
             ORDER BY score DESC LIMIT {lim}"""
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(sql, *q.params)
