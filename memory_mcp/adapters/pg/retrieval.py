@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from memory_mcp.config.settings import settings
 from memory_mcp.ports.retrieval import NodeFilter
 
 
@@ -56,11 +57,21 @@ class PgRetrieval:
         tq = q.add(tsquery)
         where = self._where(flt, q)
         lim = q.add(limit)
-        # Index stays 'simple' (the service already stems RU). Query uses
-        # 'english' so English morphology matches SQLite's porter tokenizer.
-        # Measured: 'drinks' finds 'drink'; 'english' leaves Cyrillic intact.
+        ref = settings.pg_fts_len_ref
+        # Index 'simple' (service stems RU); query 'english' matches porter.
+        # Ranking: ts_rank (TF) — bm25 is TF-IDF, so ts_rank is the analogue;
+        # ts_rank_cd (cover density) gave mass zero-ties with unstable order.
+        #
+        # Length penalty reproduces bm25's SATURATING form (1-b + b*len/ref,
+        # b=0.75) instead of ts_rank's flags: norm=2 divides by length linearly
+        # and absolutely, which crushes long evidence turns; norm=0 has no
+        # penalty and lets long documents dominate. Measured on 5 LongMemEval
+        # items, neither flag hit all five. This is an approximation of bm25's
+        # length factor — TF saturation and IDF still differ.
         sql = f"""
-            SELECT n.id, ts_rank_cd(n.content_tsv, to_tsquery('english', {tq})) AS score
+            SELECT n.id,
+                   ts_rank(n.content_tsv, to_tsquery('english', {tq}))
+                   / (0.25 + 0.75 * length(n.content_tsv)::float8 / {ref}) AS score
             FROM nodes n
             WHERE n.content_tsv @@ to_tsquery('english', {tq}) AND {where}
             ORDER BY score DESC LIMIT {lim}"""

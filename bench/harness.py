@@ -66,6 +66,7 @@ class Config:
     judge_max_tokens: int = 512
     retrieval_only: bool = False  # skip answer+judge: deterministic retrieval A/B
     fts_only: bool = False        # intentional ablation: no vectors expected
+    autopsy: bool = False         # print channel ranks for every question
 
 @dataclass
 class Result:
@@ -317,6 +318,63 @@ async def _backfill_vectors(ctx) -> int:
         previous = left
     return (await ctx.storage.stats()).get("pending_embeddings", 0)
 
+async def _autopsy(ctx, question: str, evidence: set[str]) -> None:
+    """Channel-level evidence ranks: 'not matched' vs 'ranked out of top-k'."""
+    from memory_mcp.ports.retrieval import NodeFilter
+    from memory_mcp.services.search import build_fts_tokens
+
+    tokens = build_fts_tokens(question)
+    flt = NodeFilter(types=("episodic",))
+    print(f"    autopsy: tokens={tokens}", flush=True)
+
+    async def rank_of(pairs):
+        if not pairs:
+            return None, 0
+        rows = await ctx.storage.fetch_nodes([i for i, _ in pairs])
+        sid = {r["id"]: r["session_id"] for r in rows}
+        for k, (i, _) in enumerate(pairs):
+            if sid.get(i) in evidence:
+                return k, len(pairs)
+        return None, len(pairs)
+
+    fts = await ctx.search._r.fts_search(tokens, flt, limit=40)
+    r, n = await rank_of(fts)
+    print(f"    fts(port): n={n} evidence_rank={r}", flush=True)
+
+    try:
+        emb = await ctx.embedding.embed_query(question)
+        k = min(settings.knn_k * settings.vec_overfetch, 10000)
+        vec = await ctx.search._r.knn_nodes(emb, flt, k=k, limit=40)
+        r, n = await rank_of(vec)
+        print(f"    vec(port): n={n} evidence_rank={r}", flush=True)
+    except EmbeddingError:
+        print("    vec: unavailable", flush=True)
+
+    if settings.backend != "postgres":
+        return
+    tq = " | ".join(f"{t}:*" for t in tokens)
+    async with ctx.storage.pool.acquire() as conn:
+        rendered = await conn.fetchval("SELECT to_tsquery('english', $1)::text", tq)
+        print(f"    tsquery={rendered!r}", flush=True)
+        for fn, norm in (("ts_rank_cd", 0), ("ts_rank_cd", 1), ("ts_rank_cd", 2),
+                         ("ts_rank", 0), ("ts_rank", 1), ("ts_rank", 2)):
+            rows = await conn.fetch(f"""
+                SELECT n.id, {fn}(n.content_tsv, to_tsquery('english', $1), {norm}) AS s
+                FROM nodes n
+                WHERE n.content_tsv @@ to_tsquery('english', $1)
+                  AND n.type = 'episodic' AND n.valid_until IS NULL
+                ORDER BY s DESC LIMIT 40""", tq)
+            r, n = await rank_of([(row["id"], row["s"]) for row in rows])
+            print(f"    {fn} norm={norm}: n={n} evidence_rank={r}", flush=True)
+
+    hits = await ctx.search.search(question, limit=40,
+                                   node_types=["episodic"], include_episodes=True)
+    ids = [h["id"] for h in hits]
+    rows = await ctx.storage.fetch_nodes(ids) if ids else []
+    sid = {r["id"]: r["session_id"] for r in rows}
+    rank = next((k for k, i in enumerate(ids) if sid.get(i) in evidence), None)
+    print(f"    fused(limit=40): n={len(ids)} evidence_rank={rank}", flush=True)
+
 async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
     db_dir = run_dir / item.iid
     settings.db_path = db_dir / "memory.db"
@@ -371,6 +429,8 @@ async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
                     if arm == "memory" and ids and (set(q.evidence) & sids):
                         rows = await ctx.storage.fetch_nodes(ids)
                         recall = bool({r["session_id"] for r in rows} & set(q.evidence))
+                        if recall is False or cfg.autopsy:
+                            await _autopsy(ctx, q.question, set(q.evidence))
                     if cfg.retrieval_only:
                         # recall is LLM-independent; skip answer/judge entirely
                         pred, ams, aerr = "", 0.0, None

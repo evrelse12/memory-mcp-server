@@ -35,3 +35,6 @@ models/
 *.bin
 .cache/
 pgdata/
+bench/longmemeval_s_cleaned.json
+bench/results/
+db/pgdata/

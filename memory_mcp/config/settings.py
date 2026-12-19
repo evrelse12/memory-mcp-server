@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     pg_dsn: str | None = None
     pg_pool_min: int = Field(default=1, ge=1)
     pg_pool_max: int = Field(default=10, ge=1)
+    pg_fts_len_ref: int = Field(default=50, ge=1)
 
     # --- Transport ---
     transport: Literal["stdio", "http"] = "stdio"

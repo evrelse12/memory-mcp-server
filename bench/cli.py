@@ -24,6 +24,13 @@ def main() -> int:
     p.add_argument("--format", default="auto", choices=["auto", "longmemeval", "locomo"])
     p.add_argument("--inspect", action="store_true", help="print structure and exit")
     p.add_argument("--limit", type=int, default=20, help="items to run (0 = all)")
+    p.add_argument("--autopsy", action="store_true",
+                   help="print channel-level evidence ranks for every question")
+    p.add_argument(
+        "--only",
+        default=None,
+        help="comma-separated item ids to run (debug; overrides --limit/--stratify)",
+    )
     p.add_argument(
         "--stratify",
         action="store_true",
@@ -56,7 +63,13 @@ def main() -> int:
         return 0
 
     items = datasets.load(args.data, args.format)
-    if args.stratify:
+    if args.only:
+        # accept both "iid" and "iid/qid" — the miss report prints the latter
+        want = {s.strip().split("/")[0] for s in args.only.split(",") if s.strip()}
+        items = [it for it in items if it.iid in want]
+        if not items:
+            raise SystemExit(f"no items matched --only={args.only}")
+    elif args.stratify:
         buckets = defaultdict(list)
         for it in items:
             buckets[it.questions[0].kind if it.questions else "?"].append(it)
@@ -95,6 +108,7 @@ def main() -> int:
         keep_db=args.keep_db,
         retrieval_only=args.retrieval_only,
         fts_only=args.fts_only,
+        autopsy=args.autopsy,
     )
     meta = {
         "dataset": args.data,
