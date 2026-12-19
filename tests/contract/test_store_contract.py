@@ -154,3 +154,18 @@ async def test_meta_roundtrip(store):
     await store.meta_set("k", "v1")
     await store.meta_set("k", "v2")
     assert await store.meta_get("k") == "v2"
+
+
+@pytest.mark.asyncio
+async def test_backdate_session(store):
+    await store.record_episode(content="a", session_id="s-bd")
+    await store.record_episode(content="b", session_id="s-bd")
+    await store.record_episode(content="other", session_id="s-other")
+
+    await store.backdate_session("s-bd", 1000)
+
+    rows = await store.fetch_nodes_by_session("s-bd")
+    assert {r["event_time"] for r in rows} == {1000}
+    assert {r["created_at"] for r in rows} == {1000}
+    other = await store.fetch_nodes_by_session("s-other")
+    assert other[0]["event_time"] != 1000

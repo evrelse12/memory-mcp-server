@@ -40,6 +40,11 @@ def main() -> int:
         "--fts-only", action="store_true", help="disable embeddings (ablation: FTS recall only)"
     )
     p.add_argument("--baseline", action="store_true", help="also run no-memory arm")
+    p.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="skip answer/judge: deterministic retrieval A/B between backends",
+    )
     p.add_argument("--keep-db", action="store_true")
     p.add_argument("--out", default=None)
     args = p.parse_args()
@@ -72,6 +77,9 @@ def main() -> int:
     os.environ["MEMORY_LOG_LEVEL"] = "WARNING"
     os.environ["MEMORY_LOG_TO_FILE"] = "false"
     if args.fts_only:
+        # Force the HTTP backend, then point it at a dead port: with ONNX the
+        # embedding runs in-process and ignores the URL entirely.
+        os.environ["MEMORY_EMBEDDING_BACKEND"] = "http"
         os.environ["MEMORY_EMBEDDING_API_URL"] = "http://127.0.0.1:9"
 
     from bench import harness
@@ -85,6 +93,8 @@ def main() -> int:
         max_sessions=args.max_sessions,
         max_turns=args.max_turns,
         keep_db=args.keep_db,
+        retrieval_only=args.retrieval_only,
+        fts_only=args.fts_only,
     )
     meta = {
         "dataset": args.data,
@@ -103,6 +113,8 @@ def main() -> int:
                             else settings.embedding_model),
         "max_sessions": cfg.max_sessions,
         "max_turns": cfg.max_turns,
+        "backend": settings.backend,
+        "retrieval_only": cfg.retrieval_only,
     }
     try:
         results = asyncio.run(harness.run_all(items, cfg, tmp))

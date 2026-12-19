@@ -52,7 +52,6 @@ Model answer: {pred}
 Did the model correctly refuse or say it does not know, instead of inventing an answer?
 Answer with exactly one word: yes or no."""
 
-
 @dataclass
 class Config:
     mode: str = "episodes"  # episodes | facts | hybrid
@@ -65,7 +64,8 @@ class Config:
     embed_timeout: float = 1800.0
     keep_db: bool = False
     judge_max_tokens: int = 512
-
+    retrieval_only: bool = False  # skip answer+judge: deterministic retrieval A/B
+    fts_only: bool = False        # intentional ablation: no vectors expected
 
 @dataclass
 class Result:
@@ -251,6 +251,71 @@ async def _judge(llm, q, pred: str, max_tokens: int = 512) -> tuple[bool | None,
         return None, raw, f"judge unparsable (finish={finish}): {raw[:80]!r}"
     return verdict, raw, None
 
+_BENCH_KEEP_META = ("embedding_dim", "embedding_model")
+
+
+def _pg_dsn_for_bench() -> str:
+    """Guard: the benchmark TRUNCATEs, so it must target a dedicated DB."""
+    dsn = settings.pg_dsn or ""
+    dbname = dsn.rsplit("/", 1)[-1].split("?")[0]
+    if "bench" not in dbname:
+        raise SystemExit(
+            f"refusing to reset database {dbname!r}: the benchmark wipes all data.\n"
+            "Create a dedicated DB (e.g. memory_bench) and point MEMORY_PG_DSN at it."
+        )
+    return dsn
+
+async def _reset_postgres() -> None:
+    """Per-item isolation: Postgres has no throwaway file, so wipe the bench DB.
+
+    Tolerates a not-yet-migrated database: on the first item the schema is
+    created later, by PgDatabase.initialize() inside the server lifespan.
+    """
+    import asyncpg
+
+    conn = await asyncpg.connect(_pg_dsn_for_bench())
+    try:
+        if await conn.fetchval("SELECT to_regclass('public.nodes')") is None:
+            return  # schema not created yet — nothing to clean
+        await conn.execute(
+            "TRUNCATE nodes, edges, entities, node_entities, sessions, "
+            "node_vectors, entity_vectors CASCADE")
+        await conn.execute(
+            "DELETE FROM meta WHERE key <> ALL($1::text[])", list(_BENCH_KEEP_META))
+    finally:
+        await conn.close()
+
+async def _backfill_vectors(ctx) -> int:
+    """Deferred embeddings are flagged for nightly backfill, NOT in-flight tasks,
+    so drain() never covers them. Fill them explicitly — otherwise the dense
+    channel is silently incomplete and the A/B measures FTS only.
+    """
+    previous = -1
+    reported = False
+    for _ in range(20):  # bounded passes
+        ids = await ctx.storage.nodes_without_vectors(limit=500)
+        if not ids:
+            break
+        for nid in ids:
+            node = await ctx.storage.get_node(nid)
+            if node is None:
+                continue
+            try:
+                emb = await ctx.embedding.embed_document(node["content"])
+            except EmbeddingError as e:
+                if not reported:
+                    print(
+                        f"  backfill embed failed (chars={len(node['content'])}): {e}",
+                        flush=True,
+                    )
+                    reported = True
+                continue
+            await ctx.storage.insert_embedding_and_clear_flag(nid, emb)
+        left = (await ctx.storage.stats()).get("pending_embeddings", 0)
+        if left == 0 or left == previous:
+            break  # done, or no progress (embedder rejects these inputs)
+        previous = left
+    return (await ctx.storage.stats()).get("pending_embeddings", 0)
 
 async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
     db_dir = run_dir / item.iid
@@ -258,6 +323,9 @@ async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
     if cfg.consolidate:
         # LongMemEval asks about assistant-side content too.
         settings.consolidate_assistant = True
+    pg = settings.backend == "postgres"
+    if pg:
+        await _reset_postgres()
     sessions = _select_sessions(item, cfg)
     sids = {s.sid for s in sessions}
     results: list[Result] = []
@@ -271,17 +339,25 @@ async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
                 for t in turns:
                     await ctx.hot_path.record_message(s.sid, t.text, role=t.role)
                 if s.ts:
-                    await ctx.storage.execute(
-                        "UPDATE nodes SET event_time=?, created_at=? WHERE session_id=?",
-                        (s.ts, s.ts, s.sid),
-                    )
+                    await ctx.storage.backdate_session(s.sid, s.ts)
                 else:
                     unparsed += 1
             await drain(timeout=cfg.embed_timeout)
+            if not cfg.fts_only:
+                await _backfill_vectors(ctx)
             if cfg.consolidate:
                 for s in sessions:
                     await ctx.consolidator.consolidate_session(s.sid)
+                await drain(timeout=cfg.embed_timeout)
+                if not cfg.fts_only:
+                    await _backfill_vectors(ctx)
             pending = (await ctx.storage.stats()).get("pending_embeddings", 0)
+            if pending and not cfg.fts_only:
+                print(
+                    f"  WARNING {item.iid}: {pending} nodes without vectors — "
+                    f"dense channel incomplete, retrieval A/B is not valid",
+                    flush=True,
+                )
 
             for q in item.questions:
                 arms = ["memory", "no-memory"] if cfg.baseline else ["memory"]
@@ -295,10 +371,16 @@ async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
                     if arm == "memory" and ids and (set(q.evidence) & sids):
                         rows = await ctx.storage.fetch_nodes(ids)
                         recall = bool({r["session_id"] for r in rows} & set(q.evidence))
-                    pred, ams, aerr = await _answer(llm, q.question, context, arm)
-                    verdict, jraw, jerr = (None, "", None)
-                    if pred.strip():
-                        verdict, jraw, jerr = await _judge(llm, q, pred, cfg.judge_max_tokens)
+                    if cfg.retrieval_only:
+                        # recall is LLM-independent; skip answer/judge entirely
+                        pred, ams, aerr = "", 0.0, None
+                        verdict, jraw, jerr = None, "", None
+                    else:
+                        pred, ams, aerr = await _answer(llm, q.question, context, arm)
+                        verdict, jraw, jerr = (None, "", None)
+                        if pred.strip():
+                            verdict, jraw, jerr = await _judge(
+                                llm, q, pred, cfg.judge_max_tokens)
                     results.append(
                         Result(
                             item=item.iid,
@@ -321,43 +403,47 @@ async def run_item(item, cfg: Config, run_dir: Path, llm) -> list[Result]:
                     )
     finally:
         settings.db_path = None
+        if pg and not cfg.keep_db:
+            await _reset_postgres()
         if not cfg.keep_db:
             shutil.rmtree(db_dir, ignore_errors=True)
     return results
-
 
 async def run_all(items, cfg: Config, run_dir: Path) -> list[Result]:
     llm = LLMClient()
     out: list[Result] = []
     try:
-        # Fail fast BEFORE the expensive ingest if the chat model is unreachable.
-        try:
-            await llm.chat(
-                [{"role": "user", "content": "Reply with one word: ok"}],
-                max_tokens=8,
-                temperature=0.0,
-            )
-            print(f"chat LLM: OK ({settings.llm_api_url})", flush=True)
-            probe = await llm.chat(
-                [
-                    {
-                        "role": "user",
-                        "content": "Is 2+2 equal to 4? Answer with exactly one word: yes or no.",
-                    }
-                ],
-                max_tokens=cfg.judge_max_tokens,
-                temperature=0.0,
-            )
-            print(
-                f"judge probe: {probe[:40]!r} "
-                f"(finish={llm.last_finish_reason}, verdict={_yesno(probe)})",
-                flush=True,
-            )
-        except LLMError as e:
-            raise SystemExit(
-                f"chat LLM unreachable at {settings.llm_api_url}: {e}\n"
-                "Start llama-server or fix MEMORY_LLM_API_URL before benchmarking."
-            ) from e
+        if not cfg.retrieval_only:
+            # Fail fast BEFORE the expensive ingest if the chat model is unreachable.
+            try:
+                await llm.chat(
+                    [{"role": "user", "content": "Reply with one word: ok"}],
+                    max_tokens=8,
+                    temperature=0.0,
+                )
+                print(f"chat LLM: OK ({settings.llm_api_url})", flush=True)
+                probe = await llm.chat(
+                    [
+                        {
+                            "role": "user",
+                            "content": "Is 2+2 equal to 4? Answer with exactly one word: yes or no.",
+                        }
+                    ],
+                    max_tokens=cfg.judge_max_tokens,
+                    temperature=0.0,
+                )
+                print(
+                    f"judge probe: {probe[:40]!r} "
+                    f"(finish={llm.last_finish_reason}, verdict={_yesno(probe)})",
+                    flush=True,
+                )
+            except LLMError as e:
+                raise SystemExit(
+                    f"chat LLM unreachable at {settings.llm_api_url}: {e}\n"
+                    "Start llama-server or fix MEMORY_LLM_API_URL before benchmarking."
+                ) from e
+        else:
+            print("retrieval-only: answer/judge skipped, chat LLM not required", flush=True)
         emb = EmbeddingService()
         try:
             await emb.embed_query("ping")
@@ -373,8 +459,11 @@ async def run_all(items, cfg: Config, run_dir: Path) -> list[Result]:
             mem = [r for r in rs if r.arm == "memory"]
             ok = sum(r.correct is True for r in mem)
             graded = sum(r.correct is not None for r in mem)
+            hits = sum(r.recall is True for r in mem)
+            rec_n = sum(r.recall is not None for r in mem)
             print(
-                f"[{i}/{len(items)}] {item.iid}: {ok}/{graded} graded"
+                f"[{i}/{len(items)}] {item.iid}: recall {hits}/{rec_n}"
+                + (f", {ok}/{graded} graded" if graded else "")
                 + (f" ERR {mem[0].error}" if mem and mem[0].error else ""),
                 flush=True,
             )

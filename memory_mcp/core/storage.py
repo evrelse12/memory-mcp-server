@@ -315,6 +315,16 @@ class Storage:
             wait=wait,
         )
 
+    async def backdate_session(
+        self, session_id: str, ts: int, *, wait: bool = True
+    ) -> int | None:
+        """Set event_time/created_at for every node of a session (benchmark ingest)."""
+        return await self._q.execute(
+            "UPDATE nodes SET event_time=?, created_at=? WHERE session_id=?",
+            (ts, ts, session_id),
+            wait=wait,
+        )
+
     # ------------------------------------------------------------ edges
     async def insert_edge(self, data: dict, *, wait: bool = True) -> str | None:
         stmt = self.edge_stmt(

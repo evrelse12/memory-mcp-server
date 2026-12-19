@@ -238,6 +238,13 @@ class PgStore:
                 return _count(await conn.execute(
                     "UPDATE nodes SET needs_embedding=0 WHERE id=$1", node_id))
 
+    async def backdate_session(self, session_id: str, ts: int, *,
+                               wait: bool = True) -> int | None:
+        async with self.pool.acquire() as conn:
+            return _count(await conn.execute(
+                "UPDATE nodes SET event_time=$1, created_at=$1 WHERE session_id=$2",
+                ts, session_id))
+
     # ------------------------------------------------------------ edges
     async def insert_edge(self, data: dict, *, wait: bool = True) -> str | None:
         sql, params = self._edge_stmt(
