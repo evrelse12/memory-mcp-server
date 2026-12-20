@@ -1,7 +1,5 @@
 # Contributing
 
-## Setup
-```bash
-python3 -m venv venv && source venv/bin/activate
-pip install -e ".[dev]"
-pre-commit install
+The full guide lives in **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)**.
+
+Before opening a PR: `./venv/bin/pytest -q` and `./venv/bin/ruff check .`.
