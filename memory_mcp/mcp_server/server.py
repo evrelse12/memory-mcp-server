@@ -208,23 +208,15 @@ def _build_auth():
     )
 
 def _validate_http_settings() -> None:
-    """No token is allowed, but it must be a deliberate, visible choice.
+    if not settings.http_token and not _is_loopback(settings.http_host):
+        raise RuntimeError(
+            "MEMORY_HTTP_TOKEN is required when MEMORY_HTTP_HOST is not loopback "
+            f"(got {settings.http_host!r}). Generate one with: "
+            'python -c "import secrets; print(secrets.token_urlsafe(32))"')
 
-    Default host is loopback, so any non-loopback value was set explicitly.
-    """
-    if settings.http_token:
-        return
-    if _is_loopback(settings.http_host):
-        logger.warning(
-            "HTTP without token: loopback-only (%s) — not reachable from other "
-            "hosts, nor from outside a container", settings.http_host)
-    else:
-        logger.warning(
-            "INSECURE: HTTP bound to %s WITHOUT a bearer token — anyone who can "
-            "reach this port can read and rewrite your memory. Set "
-            "MEMORY_HTTP_TOKEN; generate one with: "
-            'python -c "import secrets; print(secrets.token_urlsafe(32))"',
-            settings.http_host)
+
+mcp = FastMCP("memory-server", instructions=SERVER_INSTRUCTIONS,
+              lifespan=lifespan, auth=_build_auth())
 
 def tool_errors(fn):
     @wraps(fn)
