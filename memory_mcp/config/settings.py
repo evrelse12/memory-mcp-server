@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     embedding_model: str = "nomic-embed-text-v2-moe-q8_0"
     embedding_dim: int = Field(default=256, ge=64, le=4096)
     embedding_timeout: float = Field(default=10.0, gt=0)
+    embedding_max_chars: int = Field(default=1200, ge=0)
     embedding_connect_timeout: float = Field(default=3.0, gt=0)
     embedding_query_prefix: str = "search_query: "
     embedding_document_prefix: str = "search_document: "
@@ -51,6 +52,8 @@ class Settings(BaseSettings):
     embedding_backend: Literal["http", "onnx"] = "http"
     onnx_embedding_model: str = "gpahal/bge-m3-onnx-int8"
     onnx_embedding_file: str = "model_quantized.onnx"
+    onnx_max_tokens: int = Field(default=512, ge=32, le=8192)
+    onnx_threads: int = Field(default=4, ge=1)
 
     # --- Memory behaviour ---
     session_timeout_minutes: int = Field(default=30, ge=1)
