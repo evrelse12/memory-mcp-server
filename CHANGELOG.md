@@ -1,5 +1,80 @@
 # Changelog
 
+## v0.9.0 — Single-user baseline (internal)
+
+Refactoring: storage port closed, raw SQL confined to adapters. No user-visible
+behaviour change; the foundation for the Postgres backend added in v0.10.0.
+
+### Changed
+- **Ports & adapters architecture**: `memory_mcp/ports/` (Embedder, Retrieval,
+  Hooks) define the contracts; SQLite and Postgres adapters implement them.
+  Services, agents and tools no longer emit backend-specific SQL.
+- **Contract test suite** in `tests/contract/` runs unchanged against both
+  backends; the Postgres backend in v0.10.0 ships with the same suite green.
+- Raw SQL previously scattered across services moved into adapter methods; each
+  new storage capability now has a named port method rather than an escape hatch.
+
+### Notes
+- Schema versions are independent per backend: SQLite `v4`, Postgres `v1`.
+- This release is single-user by design (SQLite + single-writer queue). The
+  Postgres backend in v0.10.0 adds concurrent writers via MVCC.
+
+## v0.10.0 — Postgres backend
+
+### Added
+- **PostgreSQL + pgvector backend**, selected by `MEMORY_BACKEND`. Same ports,
+  same contract suite; SQLite remains the default and needs no extra packages.
+  `pip install -e ".[postgres]"` (asyncpg + pgvector), pool sizing via
+  `MEMORY_PG_POOL_MIN/MAX`, automatic migrations, embedding identity pinned in
+  `meta` with fail-fast on mismatch.
+- **Ports & adapters**: `memory_mcp/ports/` (embedder, retrieval, hooks);
+  SQLite and Postgres adapters behind them. Services, agents and tools no longer
+  emit backend-specific SQL.
+- **Benchmark harness**: `--retrieval-only` (deterministic, LLM-free A/B),
+  `--only <ids>`, `--autopsy` (per-channel evidence ranks), per-backend isolation
+  with a `bench`-name guard, explicit vector backfill, working `--fts-only`
+  ablation with the ONNX backend.
+- **CI Postgres job** against `pgvector/pgvector:pg19`; the main matrix stays lean
+  and proves the core works without asyncpg.
+- **Docs**: POSTGRES.md; CONFIGURATION.md covers all 67 settings and carries a
+  self-check script; BENCHMARKS.md records the parity, ablation, ranking and
+  HNSW measurements.
+
+### Fixed
+- **Silent embedding data loss.** Over-limit input either failed with HTTP 400 —
+  leaving the node unembedded forever — or was truncated silently by the ONNX
+  tokenizer. Input is now clamped at a word boundary before dispatch, with a
+  warning naming the loss (`MEMORY_EMBEDDING_MAX_CHARS`, default 1200, `0` = off).
+- **ONNX inference blocked the event loop** for the whole inference (measured
+  348 ms stall). Moved to `asyncio.to_thread`; stall now ~5 ms. Session threads
+  and tokenizer limit are configurable (`MEMORY_ONNX_THREADS`,
+  `MEMORY_ONNX_MAX_TOKENS`).
+- **Postgres lexical ranking**: `ts_rank` (term frequency) instead of
+  `ts_rank_cd` (cover density), which was the wrong analogue for bm25 and produced
+  zero-score ties whose order varied between plans. Added a bm25-style saturating
+  length penalty (`MEMORY_PG_FTS_LEN_REF`, default 50).
+- **HNSW recall**: `ef_search` raised to `k` per statement; the pgvector default
+  of 40 lost ~4% of neighbours at k=512, silently degrading dedup.
+- **Packaging**: version had drifted from the tagged release; `postgres` extra
+  added; test-only `uvicorn` and `pre-commit` declared in `dev`.
+
+### Measured
+- Retrieval parity, LongMemEval_S 30 stratified items, full haystack,
+  retrieval-only, identical embedder: recall@8 **1.00 both backends**;
+  p50/p95 23.6/38.4 ms (SQLite) vs 25.2/38.9 ms (Postgres).
+- Lexical-only ablation: 1.00 SQLite vs 0.967 Postgres (one question of thirty).
+- HNSW recall at k=512: 0.959 at `ef_search=40`, 0.996 at `ef_search=k`.
+- Test-suite: 135 passed with Postgres; 108 passed + 27 skipped without.
+
+### Notes
+- Ranking is **not identical** across backends and dense search on Postgres is
+  approximate — documented differences, not defects.
+- The parity run used 512-token inputs on both sides: it validates backend
+  parity, **not** long-episode handling.
+- Similarity thresholds remain calibrated to the default embedder. Switching
+  models requires re-embedding **and** re-calibration.
+- macOS still excluded from CI (python.org builds lack `enable_load_extension`).
+
 ## v0.8.0 — Verified memory
 
 ### Added

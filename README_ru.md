@@ -2,21 +2,16 @@
 
 # 🧠 memory-mcp-server
 
-**Постоянная, проверенная долговременная память для локальных LLM — в одном SQLite-файле.**
+**Постоянная, проверенная долговременная память для локальных LLM — один переносимый файл или ваш Postgres.**
 
-Полностью офлайн · Без облака · Без внешней векторной БД · Без телеметрии
+Полностью офлайн · Без облака · Внешняя векторная БД не нужна · Без телеметрии
 
-[![CI](https://github.com/evrelse12/memory-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/evrelse12/memory-mcp-server/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue.svg)](https://www.python.org)
-[![MCP](https://img.shields.io/badge/MCP-compatible-blueviolet.svg)](https://modelcontextprotocol.io)
-
-[Быстрый старт](#-быстрый-старт) ·
-[Как работает](#-как-работает) ·
-[Бенчмарки](#-бенчмарки) ·
-[Сравнение](#-сравнение) ·
-[Документация](#-документация) ·
-[Roadmap](#-roadmap)
+Быстрый старт ·
+Как работает ·
+Бенчмарки ·
+Сравнение ·
+Документация ·
+Roadmap
 
 </div>
 
@@ -29,13 +24,15 @@
 
 **memory-mcp-server** ведёт себя как память: консолидирует опыт, забывает
 неактуальное, ведёт каждый факт к источнику и изолирует непроверенные выводы LLM,
-пока адверсариальный критик не докажет их по исходному диалогу. Всё в одном
-переносимом `.db`-файле, на вашей машине.
+пока адверсариальный критик не докажет их по исходному диалогу. По умолчанию всё
+живёт в одном переносимом `.db`-файле на вашей машине — и тот же движок работает
+на Postgres, когда нужны конкурентные записи или общий хост.
 
 ## ✨ Особенности
 
-- 🗃 **Один файл** — SQLite (WAL) + `sqlite-vec`. Больше ничего не деплоить.
-- 🔍 **Гибридный поиск** — FTS5 (RU/EN) + dense KNN + RRF + граф и сущности.
+- 🗃 **Два бэкенда хранилища** — SQLite (WAL) + `sqlite-vec` по умолчанию, деплоить
+  нечего; PostgreSQL + pgvector по желанию. Одни порты, один контрактный набор тестов.
+- 🔍 **Гибридный поиск** — FTS5 / `ts_rank` (RU/EN) + dense KNN + RRF + граф и сущности.
 - 📉 **Забывание — фича** — затухание Эббингауза, подкрепление, ночная чистка.
 - 🛡 **Проверенная память** — Consolidation → Reflection: NLI-гейт + критик.
 - 🧾 **Провенанс** — `derived_from` и `supersedes`; `explain_fact` показывает цепочку.
@@ -75,7 +72,16 @@ llama-server -m <chat-model>.gguf -a <alias> --jinja --port 9931
 }}}
 ```
 
-Полная установка, systemd и HTTP: **[docs/INSTALL.md](docs/INSTALL.md)**, **[docs/HTTP.md](docs/HTTP.md)**.
+Нужен Postgres? Установи pgvector сам, затем:
+
+```bash
+./venv/bin/pip install -e ".[postgres]"
+MEMORY_BACKEND=postgres MEMORY_PG_DSN="postgresql://user:pass@host:5432/memory" \
+  ./venv/bin/memory-mcp
+```
+
+Полная установка, systemd, HTTP и настройка Postgres:
+**docs/INSTALL.md**, **docs/HTTP.md**, **docs/POSTGRES.md**.
 
 ## 🧠 Как работает
 
@@ -87,7 +93,7 @@ flowchart LR
   R --> C[get_turn_context]
   C --> A[Ответ]
   A --> S[remember_fact / correct_fact]
-  S --> DB[(SQLite + sqlite-vec)]
+  S --> DB[(SQLite или Postgres)]
 ```
 
 **Ночь** — Consolidation → Reflection:
@@ -103,29 +109,40 @@ flowchart LR
 
 Сказанное пользователем — canonical сразу. Выведенное LLM — гипотеза: скрыта от
 ответов, проходит NLI по источникам, затем критика, обязанного ссылаться на
-доказательства. Подробнее: **[docs/CONSOLIDATION_REFLECTION.md](docs/CONSOLIDATION_REFLECTION.md)**.
+доказательства. Подробнее: **docs/CONSOLIDATION_REFLECTION.md**.
 
 ## 📊 Бенчмарки
 
-**LongMemEval_S** (стратифицированные 20), локальный судья:
+**Accuracy ответов** — LongMemEval_S, стратифицированные 20, локальный судья:
 
 | Метрика | Результат |
 |---|---|
-| CI-тесты | **66 passed** (Ubuntu + Windows) |
-| Retrieval recall@8 (session-level) | **1.00** |
 | Accuracy **с памятью** | **0.53** |
 | Accuracy **без памяти** | **0.20** |
+| Retrieval recall@8 (session-level) | **1.00** |
 
-Одни и те же 20 вопросов LongMemEval_S, один локальный судья: память более чем
-удваивает контроль без памяти, а поиск находит evidence-сессию во всех вопросах.
-A/B эмбеддеров (nomic vs bge-m3) проведён, но **неубедителен** на такой выборке —
-nomic остаётся дефолтом. Полные таблицы и оговорки: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Одни и те же 20 вопросов, один судья: память более чем удваивает контроль.
+
+**Паритет бэкендов** — LongMemEval_S, стратифицированные 30, полный haystack,
+только retrieval, одинаковый эмбеддер на обоих:
+
+| | SQLite | Postgres |
+|---|---|---|
+| recall@8 (session-level) | **1.00** | **1.00** |
+| retrieval ms p50 / p95 | 23.6 / 38.4 | 25.2 / 38.9 |
+
+**CI:** 135 passed с Postgres; 108 passed + 27 skipped без него
+(Ubuntu + Windows плюс отдельная job с сервисом Postgres).
+
+Ранжирование между бэкендами **не идентично**, а dense-поиск на Postgres
+приближённый — это документированные измеренные различия, а не дефекты.
+Полные таблицы, разбивка по типам и оговорки: **docs/BENCHMARKS.md**, **docs/POSTGRES.md**.
 
 ## 🆚 Сравнение
 
 | | memory-mcp | mem0 | Zep | Letta (MemGPT) | обычный RAG |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Один переносимый файл | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Один переносимый файл (режим SQLite) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Полностью офлайн | ✅ | опция | ❌ | опция | зависит |
 | Забывание / decay | ✅ | частично | temporal | агент | ❌ |
 | Верификация гипотез | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -141,22 +158,24 @@ MEMORY_DATA_DIR=/path/to/project
 MEMORY_LLM_API_URL=http://localhost:9931
 MEMORY_EMBEDDING_API_URL=http://localhost:8081
 MEMORY_TRANSPORT=stdio          # или http (+ MEMORY_HTTP_TOKEN)
+MEMORY_BACKEND=sqlite           # или postgres (+ MEMORY_PG_DSN)
 ```
 
-Полный справочник: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
+Все 67 настроек, fail-fast правила и флаги FastMCP: **docs/CONFIGURATION.md**.
 
 ## 📚 Документация
 
 | | |
 |---|---|
-| 📦 [Установка](docs/INSTALL.md) | серверы, systemd, подключение к хосту |
-| ⚙️ [Конфигурация](docs/CONFIGURATION.md) | все env-переменные, fail-fast |
-| 🏗 [Архитектура](docs/ARCHITECTURE.md) | хранилище, схема v4, гибридный поиск |
-| 🛡 [Consolidation & Reflection](docs/CONSOLIDATION_REFLECTION.md) | пайплайн верификации |
-| 🔌 [HTTP](docs/HTTP.md) | bearer, multi-client |
-| 📝 [System prompt](docs/SYSTEM_PROMPT.md) | эталонный протокол хода |
-| 📊 [Бенчмарки](docs/BENCHMARKS.md) | протокол, результаты, A/B |
-| 🧯 [Troubleshooting](docs/TROUBLESHOOTING.md) | «0 tools», пустой content, macOS |
+| 📦 Установка | серверы, systemd, подключение к хосту |
+| ⚙️ Конфигурация | все env-переменные, fail-fast |
+| 🐘 Postgres | настройка, миграции, измеренный паритет, различия |
+| 🏗 Архитектура | порты и адаптеры, схемы, гибридный поиск |
+| 🛡 Consolidation & Reflection | пайплайн верификации |
+| 🔌 HTTP | bearer, multi-client |
+| 📝 System prompt | эталонный протокол хода |
+| 📊 Бенчмарки | протокол, результаты, оговорки |
+| 🧯 Troubleshooting | «0 tools», пустой content, macOS |
 
 ## 🗺 Roadmap
 
@@ -165,18 +184,20 @@ MEMORY_TRANSPORT=stdio          # или http (+ MEMORY_HTTP_TOKEN)
 - [x] HTTP + bearer
 - [x] Consolidation → Reflection (NLI + критик)
 - [x] Бенч-харнес (LongMemEval / LoCoMo)
-- [ ] Финальные таблицы бенчмарков и релиз v0.8.0
-- [ ] Измеренный A/B эмбеддеров (nomic vs bge-m3)
-- [ ] Опциональный малый ONNX-судья / agentic-критик
+- [x] **Бэкенд Postgres + измеренный паритет поиска (v0.10.0)**
+- [ ] Образ контейнера (slim, мультиарх) с конфигурацией через env
+- [ ] Эмбеддер с длинным контекстом (ре-эмбеддинг + перекалибровка порогов)
+- [ ] Контекстные чанки: векторы уровня чанка для длинных эпизодов
+- [ ] Метрики evidence на уровне реплики + date-aware retrieval
 
 ## 🤝 Contributing
 
 Issues и PR приветствуются. Перед отправкой: `./venv/bin/pytest -q` и
-`./venv/bin/ruff check .`. См. [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
+`./venv/bin/ruff check .`. См. docs/CONTRIBUTING.md.
 
 ## 📄 Лицензия
 
-MIT © [evrelse12](https://github.com/evrelse12)
+MIT © evrelse12
 
 <div align="center">
 <sub>Local-first, privacy-respecting AI. Один файл — настоящая память.</sub>

@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import logging
 import sys
 
 import pytest
@@ -16,23 +17,40 @@ def _data(res):
     return json.loads(text) if text else None
 
 
-def test_http_requires_token_off_loopback(monkeypatch):
+def test_http_off_loopback_no_token_warns(monkeypatch, caplog):
+    """Explicit non-loopback bind without a token is allowed but must be loud."""
     from memory_mcp.config import settings as s
 
     monkeypatch.setattr(s.settings, "transport", "http")
     monkeypatch.setattr(s.settings, "http_host", "0.0.0.0")
     monkeypatch.setattr(s.settings, "http_token", None)
-    with pytest.raises(RuntimeError):
-        server._validate_http_settings()
+    with caplog.at_level(logging.WARNING):
+        server._validate_http_settings()  # must not raise
+    assert "INSECURE" in caplog.text
 
 
-def test_http_loopback_no_token_ok(monkeypatch):
+def test_http_loopback_no_token_ok(monkeypatch, caplog):
     from memory_mcp.config import settings as s
 
     monkeypatch.setattr(s.settings, "transport", "http")
     monkeypatch.setattr(s.settings, "http_host", "127.0.0.1")
     monkeypatch.setattr(s.settings, "http_token", None)
-    server._validate_http_settings()  # must not raise
+    with caplog.at_level(logging.WARNING):
+        server._validate_http_settings()  # must not raise
+    assert "loopback-only" in caplog.text
+    assert "INSECURE" not in caplog.text
+
+
+def test_http_with_token_is_quiet(monkeypatch, caplog):
+    from memory_mcp.config import settings as s
+
+    monkeypatch.setattr(s.settings, "transport", "http")
+    monkeypatch.setattr(s.settings, "http_host", "0.0.0.0")
+    monkeypatch.setattr(s.settings, "http_token", "secret123")
+    with caplog.at_level(logging.WARNING):
+        server._validate_http_settings()
+    assert "INSECURE" not in caplog.text
+    assert "loopback-only" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -2,23 +2,16 @@
 
 # 🧠 memory-mcp-server
 
-**Persistent, verified long-term memory for local LLMs — in a single SQLite file.**
+**Persistent, verified long-term memory for local LLMs — one portable file, or your own Postgres.**
 
-Fully offline · No cloud · No external vector DB · No telemetry
+Fully offline · No cloud · No external vector DB required · No telemetry
 
-[![CI](https://github.com/evrelse12/memory-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/evrelse12/memory-mcp-server/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue.svg)](https://www.python.org)
-[![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
-[![MCP](https://img.shields.io/badge/MCP-compatible-blueviolet.svg)](https://modelcontextprotocol.io)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](docs/CONTRIBUTING.md)
-
-[Quick start](#-quick-start) ·
-[How it works](#-how-it-works) ·
-[Benchmarks](#-benchmarks) ·
-[Comparison](#-comparison) ·
-[Docs](#-documentation) ·
-[ Roadmap](#-roadmap)
+Quick start ·
+How it works ·
+Benchmarks ·
+Comparison ·
+Docs ·
+Roadmap
 
 </div>
 
@@ -33,12 +26,15 @@ confident-but-wrong inferences.
 **memory-mcp-server** is a memory layer that behaves like memory: it consolidates
 experience, forgets what stops mattering, traces every fact to its source, and
 quarantines unverified LLM inferences until an adversarial critic proves them
-against the original dialogue. All of it in one portable `.db` file, on your machine.
+against the original dialogue. By default it all lives in one portable `.db` file
+on your machine — and the same engine runs on Postgres when you need concurrent
+writers or a shared host.
 
 ## ✨ Highlights
 
-- 🗃 **Single-file storage** — SQLite (WAL) + `sqlite-vec`. Nothing else to deploy.
-- 🔍 **Hybrid retrieval** — FTS5 (RU/EN) + dense KNN + RRF + graph & entity channels.
+- 🗃 **Two storage backends** — SQLite (WAL) + `sqlite-vec` by default, nothing to
+  deploy; PostgreSQL + pgvector when you need it. Same ports, same contract suite.
+- 🔍 **Hybrid retrieval** — FTS5 / `ts_rank` (RU/EN) + dense KNN + RRF + graph & entity channels.
 - 📉 **Forgetting as a feature** — Ebbinghaus decay, reinforcement on use, nightly purge.
 - 🛡 **Verified memory** — Consolidation → Reflection: NLI gate + adversarial LLM critic;
   hypotheses never reach answers until proven.
@@ -82,8 +78,16 @@ Run as an MCP server (stdio) or wire it into your host:
 }}}
 ```
 
-Full installation, systemd units and HTTP mode: **[docs/INSTALL.md](docs/INSTALL.md)**,
-**[docs/HTTP.md](docs/HTTP.md)**.
+Prefer Postgres? Install pgvector yourself, then:
+
+```bash
+./venv/bin/pip install -e ".[postgres]"
+MEMORY_BACKEND=postgres MEMORY_PG_DSN="postgresql://user:pass@host:5432/memory" \
+  ./venv/bin/memory-mcp
+```
+
+Full installation, systemd units, HTTP mode and Postgres setup:
+**docs/INSTALL.md**, **docs/HTTP.md**, **docs/POSTGRES.md**.
 
 ## 🧠 How it works
 
@@ -95,7 +99,7 @@ flowchart LR
   R --> C[get_turn_context]
   C --> A[Answer]
   A --> S[remember_fact / correct_fact]
-  S --> DB[(SQLite + sqlite-vec)]
+  S --> DB[(SQLite or Postgres)]
 ```
 
 **Nightly** — Consolidation → Reflection:
@@ -112,30 +116,40 @@ flowchart LR
 A fact stated by the user is canonical immediately. A fact *inferred* by the LLM is a
 hypothesis: hidden from answers, screened by a multilingual NLI model against its
 source episodes, then judged by a critic that must cite evidence. Details:
-**[docs/CONSOLIDATION_REFLECTION.md](docs/CONSOLIDATION_REFLECTION.md)**.
+**docs/CONSOLIDATION_REFLECTION.md**.
 
 ## 📊 Benchmarks
 
-Evaluated on **LongMemEval_S** (20-item stratified sample) with a local judge:
+**Answer accuracy** — LongMemEval_S, 20 stratified items, local judge:
 
 | Metric | Result |
 |---|---|
-| CI test-suite | **66 passed** (Ubuntu + Windows) |
-| Retrieval recall@8 (session-level) | **1.00** |
 | **Memory** answer accuracy | **0.53** |
 | **No-memory** control accuracy | **0.20** |
+| Retrieval recall@8 (session-level) | **1.00** |
 
-Same 20 LongMemEval_S questions, same local judge: memory more than doubles the
-no-memory control, and retrieval finds the evidence session in every sampled
-question. An embedding A/B (nomic vs bge-m3) was run but is **inconclusive** at this
-sample size — nomic remains the default. Full tables, per-kind breakdown and caveats:
-**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Same 20 questions, same judge: memory more than doubles the no-memory control.
+
+**Backend parity** — LongMemEval_S, 30 stratified items, full haystack,
+retrieval-only, identical embedder on both backends:
+
+| | SQLite | Postgres |
+|---|---|---|
+| recall@8 (session-level) | **1.00** | **1.00** |
+| retrieval ms p50 / p95 | 23.6 / 38.4 | 25.2 / 38.9 |
+
+**CI test-suite:** 135 passed with Postgres; 108 passed + 27 skipped without it
+(Ubuntu + Windows, plus a Postgres service job).
+
+Ranking is *not* identical between backends, and dense search on Postgres is
+approximate — both are documented, measured differences, not defects. Full tables,
+per-kind breakdown and caveats: **docs/BENCHMARKS.md**, **docs/POSTGRES.md**.
 
 ## 🆚 Comparison
 
 | | memory-mcp | mem0 | Zep | Letta (MemGPT) | plain RAG |
 |---|:---:|:---:|:---:|:---:|:---:|
-| One portable file | ✅ | ❌ | ❌ | ❌ | ❌ |
+| One portable file (SQLite mode) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Fully offline | ✅ | optional | ❌ | optional | depends |
 | Forgetting / decay | ✅ | partial | temporal | agent | ❌ |
 | Hypothesis verification | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -151,23 +165,25 @@ MEMORY_DATA_DIR=/path/to/project
 MEMORY_LLM_API_URL=http://localhost:9931
 MEMORY_EMBEDDING_API_URL=http://localhost:8081
 MEMORY_TRANSPORT=stdio          # or http (+ MEMORY_HTTP_TOKEN)
+MEMORY_BACKEND=sqlite           # or postgres (+ MEMORY_PG_DSN)
 ```
 
-Full reference, reflection thresholds and FastMCP runtime flags:
-**[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
+All 67 settings, fail-fast rules and FastMCP runtime flags:
+**docs/CONFIGURATION.md**.
 
 ## 📚 Documentation
 
 | | |
 |---|---|
-| 📦 [Installation](docs/INSTALL.md) | servers, systemd, host wiring |
-| ⚙️ [Configuration](docs/CONFIGURATION.md) | every env var, fail-fast rules |
-| 🏗 [Architecture](docs/ARCHITECTURE.md) | storage, schema v4, hybrid search |
-| 🛡 [Consolidation & Reflection](docs/CONSOLIDATION_REFLECTION.md) | the verification pipeline |
-| 🔌 [HTTP transport](docs/HTTP.md) | bearer auth, multi-client |
-| 📝 [System prompt](docs/SYSTEM_PROMPT.md) | reference per-turn protocol |
-| 📊 [Benchmarks](docs/BENCHMARKS.md) | protocol, results, embedding A/B |
-| 🧯 [Troubleshooting](docs/TROUBLESHOOTING.md) | "0 tools", empty content, macOS |
+| 📦 Installation | servers, systemd, host wiring |
+| ⚙️ Configuration | every env var, fail-fast rules |
+| 🐘 Postgres | setup, migrations, measured parity, known differences |
+| 🏗 Architecture | ports & adapters, schemas, hybrid search |
+| 🛡 Consolidation & Reflection | the verification pipeline |
+| 🔌 HTTP transport | bearer auth, multi-client |
+| 📝 System prompt | reference per-turn protocol |
+| 📊 Benchmarks | protocol, results, caveats |
+| 🧯 Troubleshooting | "0 tools", empty content, macOS |
 
 ## 🗺 Roadmap
 
@@ -176,18 +192,20 @@ Full reference, reflection thresholds and FastMCP runtime flags:
 - [x] HTTP transport + bearer auth
 - [x] Consolidation → Reflection (NLI gate + adversarial critic)
 - [x] Benchmark harness (LongMemEval / LoCoMo)
-- [ ] Finalize v0.8.0 benchmark tables & release
-- [ ] Measured embedding A/B (nomic vs bge-m3)
-- [ ] Optional small ONNX judge / agentic critic
+- [x] **Postgres backend + measured retrieval parity (v0.10.0)**
+- [ ] Container image (slim, multi-arch) with env-driven configuration
+- [ ] Long-context embedder (requires re-embedding + threshold recalibration)
+- [ ] Contextual chunking: chunk-level vectors for long episodes
+- [ ] Turn-level evidence metrics + date-aware retrieval
 
 ## 🤝 Contributing
 
 Issues and PRs welcome. Run `./venv/bin/pytest -q` and `./venv/bin/ruff check .`
-before submitting. See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
+before submitting. See docs/CONTRIBUTING.md.
 
 ## 📄 License
 
-MIT © [evrelse12](https://github.com/evrelse12)
+MIT © evrelse12
 
 <div align="center">
 <sub>Built for local-first, privacy-respecting AI. One file, real memory.</sub>
