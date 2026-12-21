@@ -1,24 +1,5 @@
 # Changelog
 
-## v0.9.0 — Single-user baseline (internal)
-
-Refactoring: storage port closed, raw SQL confined to adapters. No user-visible
-behaviour change; the foundation for the Postgres backend added in v0.10.0.
-
-### Changed
-- **Ports & adapters architecture**: `memory_mcp/ports/` (Embedder, Retrieval,
-  Hooks) define the contracts; SQLite and Postgres adapters implement them.
-  Services, agents and tools no longer emit backend-specific SQL.
-- **Contract test suite** in `tests/contract/` runs unchanged against both
-  backends; the Postgres backend in v0.10.0 ships with the same suite green.
-- Raw SQL previously scattered across services moved into adapter methods; each
-  new storage capability now has a named port method rather than an escape hatch.
-
-### Notes
-- Schema versions are independent per backend: SQLite `v4`, Postgres `v1`.
-- This release is single-user by design (SQLite + single-writer queue). The
-  Postgres backend in v0.10.0 adds concurrent writers via MVCC.
-
 ## v0.10.0 — Postgres backend
 
 ### Added
@@ -74,6 +55,19 @@ behaviour change; the foundation for the Postgres backend added in v0.10.0.
 - Similarity thresholds remain calibrated to the default embedder. Switching
   models requires re-embedding **and** re-calibration.
 - macOS still excluded from CI (python.org builds lack `enable_load_extension`).
+
+## v0.9.0 — Single-user baseline (internal)
+
+Refactoring release: the storage port is closed and raw SQL is confined to the
+storage layer. No user-visible behaviour change. This is the foundation the
+Postgres backend in v0.10.0 builds on.
+
+### Changed
+- Services, agents and tools speak the storage port instead of issuing raw SQL.
+- Backend-specific SQL confined behind named storage methods.
+
+### Notes
+- Single-user by design: SQLite with a single-writer queue.
 
 ## v0.8.0 — Verified memory
 
