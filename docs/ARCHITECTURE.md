@@ -26,17 +26,19 @@ lexical search. Connection pool via asyncpg (`MEMORY_PG_POOL_MIN/MAX`).
 
 ## Schemas
 
-Version numbers are **independent per backend**: SQLite is on `v4`
+Version numbers are **independent per backend**: SQLite is on `v5`
 (`PRAGMA user_version`), Postgres on `v1` (`meta`). Older DBs migrate in place at
 startup; newer DBs fail fast.
 
 - `nodes`: episodic / semantic / procedural / opinion. Decay fields
   (`confidence`, `decay_rate`, `last_accessed`, `access_count`), lifecycle
   (`valid_until` soft-delete), Reflection (`status`, `nli_score`,
-  `generator_model`, `critic_model`).
+  `generator_model`, `critic_model`), multi-user scope (`scope`,
+  `classification` — inert in single-user mode).
 - `edges`: temporal / causal / entity / derived_from / supersedes, with weight,
   confidence and validity window. Unique (source,target,relation) dedupes edges.
-- `entities` + `node_entities`: canonical names, aliases, mention counts.
+- `entities` + `node_entities`: canonical names, aliases, mention counts,
+  plus the same `scope` / `classification` pair.
 - `sessions`: consolidation watermark per session.
 - `meta`: embedding identity + maintenance timestamp. A model/dim mismatch
   raises at startup by design.

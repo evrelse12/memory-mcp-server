@@ -57,7 +57,7 @@ so `MEMORY_BACKEND=sqlite` needs no extra packages.
 
 ## First start
 
-Migrations apply automatically (Postgres schema `v1`; SQLite is on `v4` — the
+Migrations apply automatically (Postgres schema `v1`; SQLite is on `v5` — the
 numbers are independent per backend). Vector dimension and embedding model are
 pinned in `meta`; a mismatch **fails fast** rather than mixing incompatible
 vectors.

@@ -54,6 +54,8 @@
   parity, **not** long-episode handling.
 - Similarity thresholds remain calibrated to the default embedder. Switching
   models requires re-embedding **and** re-calibration.
+- SQLite schema is `v5` (`scope` / `classification`, inert in single-user
+  mode); the Postgres schema mirrors the same columns.
 - macOS still excluded from CI (python.org builds lack `enable_load_extension`).
 
 ## v0.9.0 — Single-user baseline (internal)
