@@ -19,7 +19,8 @@ Dump the authoritative full schema (names + current values):
 | `MEMORY_PG_POOL_MAX` | `10` | asyncpg pool maximum |
 | `MEMORY_PG_FTS_LEN_REF` | `50` | Postgres only: reference document length (lexemes) for the bm25-style length penalty |
 
-Postgres requires **pgvector installed by you** on the server:
+Postgres requires the **pgvector package** installed by you on the server. The app
+runs `CREATE EXTENSION IF NOT EXISTS vector` itself on first start:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;

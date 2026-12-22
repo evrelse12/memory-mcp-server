@@ -22,7 +22,7 @@ Common causes:
 
 - **`MEMORY_BACKEND=postgres requires MEMORY_PG_DSN`** — set the DSN.
 - **`extension "vector" is not available`** — pgvector is not installed on the
-  server. Install it, then `CREATE EXTENSION vector;` in the target database.
+  server. Install the package; the app creates the extension itself on next start.
 - **`relation "nodes" does not exist`** — migrations run inside server startup.
   A tool that connects before startup (e.g. a cleanup script) must tolerate an
   empty schema.

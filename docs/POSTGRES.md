@@ -29,8 +29,9 @@ CREATE DATABASE memory;
 CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
-Verified in CI against `pgvector/pgvector:pg19`. The extension must exist in the
-target database before first start.
+Verified in CI against `pgvector/pgvector:pg19`. The server needs the pgvector
+**package** available; the app runs `CREATE EXTENSION IF NOT EXISTS vector` itself
+on first start, so the SQL above is optional.
 
 ## Install and configure
 

@@ -1,0 +1,23 @@
+name: memory-mcp
+
+services:
+  memory:
+    # Override for local builds: MEMORY_IMAGE=memory-mcp:local docker compose up -d
+    image: ${MEMORY_IMAGE:-ghcr.io/evrelse12/memory-mcp-server:0.10.0}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MEMORY_TRANSPORT: http
+      MEMORY_HTTP_HOST: 0.0.0.0                 # deliberate: reachable from the host
+      MEMORY_HTTP_TOKEN: ${MEMORY_HTTP_TOKEN:-} # set it; empty means INSECURE warning
+    ports:
+      - "127.0.0.1:8090:8090"                   # host-side loopback; widen only if needed
+    volumes:
+      - memory-data:/data:rw                    # SQLite DB + logs
+      - memory-models:/models:rw                # NLI + HF cache, downloaded on first use
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  memory-data:
+  memory-models:

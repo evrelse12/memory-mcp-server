@@ -65,8 +65,9 @@ is handled automatically.
 
 ## Optional: PostgreSQL backend
 
-Install PostgreSQL and pgvector **yourself** — this project does not ship a
-database server.
+Install PostgreSQL and the pgvector **package** yourself — this project does not
+ship a database server. The extension itself is created automatically on first
+start; the SQL below is optional.
 
 ```sql
 CREATE DATABASE memory;
