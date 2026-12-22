@@ -176,6 +176,7 @@ MEMORY_BACKEND=sqlite           # или postgres (+ MEMORY_PG_DSN)
 | 📝 System prompt | эталонный протокол хода |
 | 📊 Бенчмарки | протокол, результаты, оговорки |
 | 🧯 Troubleshooting | «0 tools», пустой content, macOS |
+| 🐳 Docker | образ, volumes, compose, безопасность |
 
 ## 🗺 Roadmap
 
@@ -185,7 +186,7 @@ MEMORY_BACKEND=sqlite           # или postgres (+ MEMORY_PG_DSN)
 - [x] Consolidation → Reflection (NLI + критик)
 - [x] Бенч-харнес (LongMemEval / LoCoMo)
 - [x] **Бэкенд Postgres + измеренный паритет поиска (v0.10.0)**
-- [ ] Образ контейнера (slim, мультиарх) с конфигурацией через env
+- [x] Образ контейнера (slim, мультиарх) с конфигурацией через env
 - [ ] Эмбеддер с длинным контекстом (ре-эмбеддинг + перекалибровка порогов)
 - [ ] Контекстные чанки: векторы уровня чанка для длинных эпизодов
 - [ ] Метрики evidence на уровне реплики + date-aware retrieval

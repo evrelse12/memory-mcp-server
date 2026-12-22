@@ -184,6 +184,7 @@ All 67 settings, fail-fast rules and FastMCP runtime flags:
 | 📝 System prompt | reference per-turn protocol |
 | 📊 Benchmarks | protocol, results, caveats |
 | 🧯 Troubleshooting | "0 tools", empty content, macOS |
+| 🐳 Docker | image, volumes, compose, security |
 
 ## 🗺 Roadmap
 
@@ -193,7 +194,7 @@ All 67 settings, fail-fast rules and FastMCP runtime flags:
 - [x] Consolidation → Reflection (NLI gate + adversarial critic)
 - [x] Benchmark harness (LongMemEval / LoCoMo)
 - [x] **Postgres backend + measured retrieval parity (v0.10.0)**
-- [ ] Container image (slim, multi-arch) with env-driven configuration
+- [x] Container image (slim, multi-arch) with env-driven configuration
 - [ ] Long-context embedder (requires re-embedding + threshold recalibration)
 - [ ] Contextual chunking: chunk-level vectors for long episodes
 - [ ] Turn-level evidence metrics + date-aware retrieval

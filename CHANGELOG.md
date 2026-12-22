@@ -17,6 +17,9 @@
   ablation with the ONNX backend.
 - **CI Postgres job** against `pgvector/pgvector:pg19`; the main matrix stays lean
   and proves the core works without asyncpg.
+- **Container image**: slim multi-stage Dockerfile (non-root uid 10001, `/data`
+  and `/models` volumes), `docker-compose.yml`, multi-arch publish workflow
+  (amd64 + arm64) pushing to GHCR and Docker Hub. See DOCKER.md.
 - **Docs**: POSTGRES.md; CONFIGURATION.md covers all 67 settings and carries a
   self-check script; BENCHMARKS.md records the parity, ablation, ranking and
   HNSW measurements.
@@ -36,6 +39,9 @@
   length penalty (`MEMORY_PG_FTS_LEN_REF`, default 50).
 - **HNSW recall**: `ef_search` raised to `k` per statement; the pgvector default
   of 40 lost ~4% of neighbours at k=512, silently degrading dedup.
+- **HTTP without a token no longer refuses to start.** The default bind stays
+  loopback; an explicit non-loopback bind without a token is allowed and logs a
+  loud `INSECURE` warning instead of raising.
 - **Packaging**: version had drifted from the tagged release; `postgres` extra
   added; test-only `uvicorn` and `pre-commit` declared in `dev`.
 
