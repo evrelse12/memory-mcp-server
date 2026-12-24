@@ -1,28 +1,15 @@
 # Changelog
 
-## v0.10.0 — Postgres backend
+## v0.11.0 — Container image, embedding safety, docs
 
 ### Added
-- **PostgreSQL + pgvector backend**, selected by `MEMORY_BACKEND`. Same ports,
-  same contract suite; SQLite remains the default and needs no extra packages.
-  `pip install -e ".[postgres]"` (asyncpg + pgvector), pool sizing via
-  `MEMORY_PG_POOL_MIN/MAX`, automatic migrations, embedding identity pinned in
-  `meta` with fail-fast on mismatch.
-- **Ports & adapters**: `memory_mcp/ports/` (embedder, retrieval, hooks);
-  SQLite and Postgres adapters behind them. Services, agents and tools no longer
-  emit backend-specific SQL.
-- **Benchmark harness**: `--retrieval-only` (deterministic, LLM-free A/B),
-  `--only <ids>`, `--autopsy` (per-channel evidence ranks), per-backend isolation
-  with a `bench`-name guard, explicit vector backfill, working `--fts-only`
-  ablation with the ONNX backend.
-- **CI Postgres job** against `pgvector/pgvector:pg19`; the main matrix stays lean
-  and proves the core works without asyncpg.
 - **Container image**: slim multi-stage Dockerfile (non-root uid 10001, `/data`
-  and `/models` volumes), `docker-compose.yml`, multi-arch publish workflow
-  (amd64 + arm64) pushing to GHCR and Docker Hub. See DOCKER.md.
-- **Docs**: POSTGRES.md; CONFIGURATION.md covers all 67 settings and carries a
-  self-check script; BENCHMARKS.md records the parity, ablation, ranking and
-  HNSW measurements.
+  and `/models` volumes, healthcheck that short-circuits in stdio mode),
+  `docker-compose.yml` with named volumes and the host gateway, and a multi-arch
+  publish workflow (amd64 + arm64) pushing to GHCR and Docker Hub. See DOCKER.md.
+- **Documentation**: POSTGRES.md and DOCKER.md; CONFIGURATION.md covers all 67
+  settings and carries a self-check script; BENCHMARKS.md records the parity,
+  ablation, ranking and HNSW measurements; both READMEs brought up to date.
 
 ### Fixed
 - **Silent embedding data loss.** Over-limit input either failed with HTTP 400 —
@@ -31,19 +18,48 @@
   warning naming the loss (`MEMORY_EMBEDDING_MAX_CHARS`, default 1200, `0` = off).
 - **ONNX inference blocked the event loop** for the whole inference (measured
   348 ms stall). Moved to `asyncio.to_thread`; stall now ~5 ms. Session threads
-  and tokenizer limit are configurable (`MEMORY_ONNX_THREADS`,
-  `MEMORY_ONNX_MAX_TOKENS`).
-- **Postgres lexical ranking**: `ts_rank` (term frequency) instead of
-  `ts_rank_cd` (cover density), which was the wrong analogue for bm25 and produced
-  zero-score ties whose order varied between plans. Added a bm25-style saturating
-  length penalty (`MEMORY_PG_FTS_LEN_REF`, default 50).
+  and tokenizer limit are configurable.
+- **Docs said SQLite schema `v4`; it is `v5`** (`scope` / `classification`). The
+  Postgres schema already mirrored those columns — the drift was documentation only.
+- **Docs said the pgvector extension must be created by hand.** The app runs
+  `CREATE EXTENSION IF NOT EXISTS vector` itself; only the package is yours.
+- Declared test-only `uvicorn` and `pre-commit` in the `dev` extra; removed an
+  orphaned root `system_prompt.md`; one contributing guide instead of two.
+
+### Changed
+- **HTTP without a token no longer refuses to start.** The default bind stays
+  loopback with a warning; an explicit non-loopback bind without a token is
+  allowed and logs a loud `INSECURE` warning instead of raising.
+
+### Notes
+- Test-suite: 136 passed with Postgres; 109 passed + 27 skipped without.
+- The clamp is a stopgap: full coverage of long episodes needs a long-context
+  embedder or chunk-level vectors.
+- Similarity thresholds remain calibrated to the default embedder; switching
+  models requires re-embedding **and** re-calibration.
+
+## v0.10.0 — Postgres backend
+
+### Added
+- **PostgreSQL + pgvector backend**, selected by `MEMORY_BACKEND`. Same ports,
+  same contract suite; SQLite remains the default and needs no extra packages.
+  `pip install -e ".[postgres]"`, pool sizing via `MEMORY_PG_POOL_MIN/MAX`,
+  automatic migrations, embedding identity pinned in `meta` with fail-fast.
+- **Ports & adapters**: `memory_mcp/ports/` (embedder, retrieval, hooks); SQLite
+  and Postgres adapters behind them. Higher layers no longer emit backend SQL.
+- **Benchmark harness**: `--retrieval-only`, `--only <ids>`, `--autopsy`,
+  per-backend isolation with a `bench`-name guard, explicit vector backfill,
+  working `--fts-only` ablation.
+- **CI Postgres job** against `pgvector/pgvector:pg19`; the main matrix stays lean
+  and proves the core works without asyncpg.
+
+### Fixed
+- **Postgres lexical ranking**: `ts_rank` instead of `ts_rank_cd`, which was the
+  wrong analogue for bm25 and produced zero-score ties whose order varied between
+  plans. Added a bm25-style saturating length penalty (`MEMORY_PG_FTS_LEN_REF`).
 - **HNSW recall**: `ef_search` raised to `k` per statement; the pgvector default
   of 40 lost ~4% of neighbours at k=512, silently degrading dedup.
-- **HTTP without a token no longer refuses to start.** The default bind stays
-  loopback; an explicit non-loopback bind without a token is allowed and logs a
-  loud `INSECURE` warning instead of raising.
-- **Packaging**: version had drifted from the tagged release; `postgres` extra
-  added; test-only `uvicorn` and `pre-commit` declared in `dev`.
+- **Packaging**: version had drifted from the tagged release; `postgres` extra added.
 
 ### Measured
 - Retrieval parity, LongMemEval_S 30 stratified items, full haystack,
@@ -58,11 +74,7 @@
   approximate — documented differences, not defects.
 - The parity run used 512-token inputs on both sides: it validates backend
   parity, **not** long-episode handling.
-- Similarity thresholds remain calibrated to the default embedder. Switching
-  models requires re-embedding **and** re-calibration.
-- SQLite schema is `v5` (`scope` / `classification`, inert in single-user
-  mode); the Postgres schema mirrors the same columns.
-- macOS still excluded from CI (python.org builds lack `enable_load_extension`).
+- macOS excluded from CI (python.org builds lack `enable_load_extension`).
 
 ## v0.9.0 — Single-user baseline (internal)
 

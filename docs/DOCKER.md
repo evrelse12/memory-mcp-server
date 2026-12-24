@@ -10,10 +10,10 @@ or an embedding/chat server — those are external services you operate yourself
 | GHCR | `ghcr.io/evrelse12/memory-mcp-server` |
 | Docker Hub | `docker.io/evrelse/memory-mcp-server` |
 
-Tags: `0.10.0`, `0.10`, `latest`. Platforms: `linux/amd64`, `linux/arm64`.
+Tags: `0.11.0`, `0.11`, `latest`. Platforms: `linux/amd64`, `linux/arm64`.
 
 ```bash
-docker pull ghcr.io/evrelse12/memory-mcp-server:0.10.0
+docker pull ghcr.io/evrelse12/memory-mcp-server:0.11.0
 ```
 
 > GHCR packages are private until you set the package visibility to Public once;
@@ -43,7 +43,7 @@ docker run --rm \
   -v memory-data:/data:rw \
   -v memory-models:/models:rw \
   -p 127.0.0.1:8090:8090 \
-  ghcr.io/evrelse12/memory-mcp-server:0.10.0
+  ghcr.io/evrelse12/memory-mcp-server:0.11.0
 ```
 
 `host.docker.internal` is how the container reaches servers running on the host:
@@ -91,7 +91,7 @@ healthcheck short-circuits in that mode, since there is no port to probe.
 
 ```bash
 docker run --rm -i -e MEMORY_TRANSPORT=stdio \
-  -v memory-data:/data:rw ghcr.io/evrelse12/memory-mcp-server:0.10.0
+  -v memory-data:/data:rw ghcr.io/evrelse12/memory-mcp-server:0.11.0
 ```
 
 ## Security

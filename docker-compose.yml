@@ -3,7 +3,7 @@ name: memory-mcp
 services:
   memory:
     # Override for local builds: MEMORY_IMAGE=memory-mcp:local docker compose up -d
-    image: ${MEMORY_IMAGE:-ghcr.io/evrelse12/memory-mcp-server:0.10.0}
+    image: ${MEMORY_IMAGE:-ghcr.io/evrelse12/memory-mcp-server:0.11.0}
     restart: unless-stopped
     env_file: .env
     environment:
